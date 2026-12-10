@@ -1,134 +1,200 @@
-# RECLAIM — Identity Recovery Console + PhoenixMesh backend
+# \# RECLAIM
 
-RECLAIM is a new operator console for the **PhoenixMesh** backend (decentralized
-recovery for a compromised IAM). Every value it shows comes from the running
-backend, and every button calls a real backend endpoint. It contains no mock
-data.
+#
 
-```
-reclaim/
-├── backend/            PhoenixMesh (your cloud-p2p project, unchanged — see "Backend changes")
-├── frontend/           The new RECLAIM console (React + TypeScript + Vite + Tailwind)
-├── scripts/
-│   └── start-backend.sh  Linux/macOS launcher (same services and ports as the Windows one)
-├── tests/integration/  Live browser test: UI checked against the real API
-└── docs/
-    ├── FEATURES.md        What each page shows and which endpoint it uses
-    ├── API_INTEGRATION.md Endpoint ↔ UI map, request/response handling
-    ├── LIMITATIONS.md     Unsupported operations and known gaps
-    └── TESTING.md         What was tested, how, and the exact results
-```
+# \### Distributed Trust Recovery for Compromised Identity Systems
 
-## Requirements
+#
 
-| Tool | Version | For |
-|---|---|---|
-| Go | **1.26.6+** (from `backend/go.mod`) | the backend |
-| Node.js | 20.19+ or 22.12+ | the frontend |
-| Docker (optional) | Compose v2 | the containerised backend with PostgreSQL and OPA |
-| Ollama (optional) | with `llama3.2:3b` | the AI analyst panel |
+# RECLAIM is a distributed recovery system designed for situations where an organization's central Identity and Access Management (IAM) system can no longer be trusted.
 
-## 1. Start the backend
+#
 
-Pick **one** of these options.
+# Instead of relying on the compromised authority to approve its own recovery, RECLAIM uses five independent peers to collectively authorize a controlled recovery process.
 
-**Windows (no Docker)** uses your existing launcher:
+#
 
-```powershell
-cd backend
-powershell -ExecutionPolicy Bypass -File scripts\start-local.ps1 -WithoutAnalyst
-```
+# \*\*At least 3 of 5 peers must approve a recovery request before a Recovery Epoch can become active.\*\*
 
-- Leave out `-WithoutAnalyst` if Ollama is running with `llama3.2:3b`.
-- Stop the backend with `scripts\stop-local.ps1`.
+#
 
-**Linux / macOS (no Docker):**
+# \## How It Works
 
-```bash
-scripts/start-backend.sh            # automatic recovery ON (backend default)
-scripts/start-backend.sh --manual   # automatic recovery OFF, so you cast votes yourself
-scripts/start-backend.sh stop
-```
+#
 
-**Docker Compose** (adds PostgreSQL and OPA):
+# 1\. \*\*Detect\*\* — An IAM compromise or trust failure is identified.
 
-```bash
-cd backend
-docker compose up --build
-```
+# 2\. \*\*Verify\*\* — Independent peers evaluate the recovery request and known-good trust evidence.
 
-Compose publishes the coordinator on **8080** and payment-api on **8082**, not 8200/8202. Set the frontend `.env` to match (see step 2).
+# 3\. \*\*Authorize\*\* — A minimum of three valid peer signatures establishes quorum.
 
-Ports used by the local launchers:
+# 4\. \*\*Recover\*\* — A time-limited Recovery Epoch enables narrowly scoped recovery credentials.
 
-| Service | Port |
-|---|---|
-| coordinator | 8200 |
-| normal-iam | 8201 |
-| payment-api | 8202 |
-| ledger | 8203 |
-| peers 1–5 | 8211–8215 (HTTP) and 8311–8315 (libp2p) |
+# 5\. \*\*Audit\*\* — Signed, hash-linked events provide a verifiable record of recovery activity.
 
-Check the coordinator: `curl http://127.0.0.1:8200/healthz` → `{"status":"ok"}`.
+#
 
-## 2. Configure and start the frontend
+# RECLAIM does not replace IAM during normal operation. It provides an alternative authorization path for controlled recovery when the primary identity authority is untrusted.
 
-```bash
-cd frontend
-cp .env.example .env        # Windows: copy .env.example .env
-npm install
-npm run dev                 # http://127.0.0.1:5173
-```
+#
 
-`.env` contains backend URLs only, and no secrets:
+# \## Key Features
 
-| Variable | Local launchers | Docker Compose |
-|---|---|---|
-| `VITE_COORDINATOR_URL` | `http://127.0.0.1:8200` | `http://127.0.0.1:8080` |
-| `VITE_PAYMENT_URL` | `http://127.0.0.1:8202` | `http://127.0.0.1:8082` |
-| `VITE_POLL_INTERVAL_MS` | `3000` | `3000` |
+#
 
-Production build:
+# \- Five-peer distributed authorization with a 3-of-5 quorum.
 
-```bash
-npm run build      # type-checks, then writes dist/
-npm run preview    # serves dist/ at http://127.0.0.1:4173
-```
+# \- Ed25519-based peer identity and signature verification.
 
-Vite reads `.env` at build time, so rebuild after changing it.
+# \- Trust Capsules for known-good workload evidence.
 
-The console handles missing pieces explicitly:
-- If `VITE_COORDINATOR_URL` is missing, it shows a configuration screen.
-- If the coordinator is unreachable, it shows an "unavailable" screen and retries automatically.
-- If the coordinator stops while you are using it, a banner says so, actions are disabled, and the last real response stays on screen, labelled with its time.
+# \- Time-limited Recovery Epochs and scoped credentials.
 
-It never falls back to sample data.
+# \- Peer monitoring, quarantine and recovery simulations.
 
-## 3. Try a recovery
+# \- Hash-linked, signed audit history.
 
-1. **Recovery → Request recovery.** The coordinator opens an epoch for voting.
-2. **Request** a signature from three peers. Each peer checks the authorization and signs it, and the coordinator verifies the signature. After the third, the epoch becomes **ACTIVE**.
-3. **Simulation → IAM compromise.** Wait about 15 s (payment-api caches its normal token), then go to **Recovery → Run payment**. The ledger accepts a credential issued by the recovery epoch.
-4. **Audit → Verify chain.** The coordinator re-verifies every hash and signature.
-5. **Simulation → Reset environment** to start over.
+# \- Live operator console connected to the backend.
 
-With automatic recovery on (the backend default), step 3 alone triggers declaration and voting. You can turn it off on the Recovery page.
+#
 
-## Backend changes
+# \## Technology Stack
 
-**None.** `backend/` is your uploaded `cloud-p2p` folder, byte-for-byte, except:
-- `bin/phoenix.exe` was removed. It is a stale build that the launchers rebuild.
-- `logs/` was removed. It holds runtime logs.
+#
 
-No API contract, cryptographic check, quorum rule, eligibility check or production guard was changed. The integration needed no backend change: the coordinator already sends `Access-Control-Allow-Origin: *`.
+# | Component | Technologies |
 
-The old Next.js dashboard is still in `backend/dashboard/`, untouched. The new console replaces it but does not delete it.
+# |---|---|
 
-Two things to know about your backend files:
-- 35 of the 60 `.go` files have Windows (CRLF) line endings. This is harmless; normalising them shows no other formatting differences. Git's `core.autocrlf` explains it.
-- The `phoenixmesh-batch*.patch` files are already applied in the working tree. They are kept for reference.
+# | Backend | Go |
 
-## Read next
+# | Frontend | React, TypeScript, Vite |
 
-- `docs/LIMITATIONS.md` describes what the backend cannot do (for example, there is no authentication on `/api`, and the browser console can't be used in mTLS mode).
-- `docs/TESTING.md` lists exactly what was run.
+# | Peer networking | libp2p, Noise, GossipSub |
+
+# | Cryptography | Ed25519 |
+
+# | Policy engine | Open Policy Agent (OPA) |
+
+# | Monitoring | Prometheus |
+
+#
+
+# \## Project Structure
+
+#
+
+# ```text
+
+# RECLAIM/
+
+# ├── backend/       # PhoenixMesh recovery engine
+
+# ├── frontend/      # RECLAIM operator console
+
+# ├── scripts/       # Backend startup scripts
+
+# ├── tests/         # Integration tests
+
+# ├── .gitignore
+
+# └── README.md
+
+# ```
+
+#
+
+# \## Getting Started
+
+#
+
+# \### Prerequisites
+
+#
+
+# \- Go 1.26.6 or later
+
+# \- Node.js 20.19+ or 22.12+
+
+# \- npm
+
+#
+
+# Docker Compose is optional.
+
+#
+
+# \### 1. Start the Backend (Windows)
+
+#
+
+# ```powershell
+
+# cd backend
+
+# powershell -ExecutionPolicy Bypass -File scripts\\start-local.ps1 -WithoutAnalyst
+
+# ```
+
+#
+
+# The coordinator runs at `http://127.0.0.1:8200`.
+
+#
+
+# \### 2. Start the Frontend
+
+#
+
+# Open a second terminal:
+
+#
+
+# ```powershell
+
+# cd frontend
+
+# copy .env.example .env
+
+# npm install
+
+# npm run dev
+
+# ```
+
+#
+
+# Open `http://127.0.0.1:5173` in your browser.
+
+#
+
+# \### 3. Build the Frontend
+
+#
+
+# ```powershell
+
+# npm run build
+
+# ```
+
+#
+
+# \## Prototype Status
+
+#
+
+# RECLAIM is a working security-focused prototype. It demonstrates distributed recovery authorization, peer verification, scoped recovery credentials and audit verification.
+
+#
+
+# It is not a production-ready identity system. Production deployment would require additional hardening, secure key management, durable state, authenticated operator access and independently validated workload attestation.
+
+#
+
+# \---
+
+#
+
+# \*\*RECLAIM — When trust breaks, reclaim it collectively.\*\*
+
