@@ -1,68 +1,64 @@
+# 
+
 # \# RECLAIM
 
-#
+# 
 
-# \### Distributed Trust Recovery for Compromised Identity Systems
+# \*\*Distributed trust recovery when centralized identity systems can no longer be trusted.\*\*
 
-#
+# 
 
-# RECLAIM is a distributed recovery system designed for situations where an organization's central Identity and Access Management (IAM) system can no longer be trusted.
+# RECLAIM is a distributed recovery system that enables organizations to securely recover from compromised Identity and Access Management (IAM) systems.
 
-#
+# 
 
-# Instead of relying on the compromised authority to approve its own recovery, RECLAIM uses five independent peers to collectively authorize a controlled recovery process.
+# Rather than allowing a potentially compromised authority to approve its own recovery, RECLAIM uses five independent peers to collectively authorize recovery through a \*\*3-of-5 quorum\*\*.
 
-#
-
-# \*\*At least 3 of 5 peers must approve a recovery request before a Recovery Epoch can become active.\*\*
-
-#
+# 
 
 # \## How It Works
 
-#
+# 
 
-# 1\. \*\*Detect\*\* — An IAM compromise or trust failure is identified.
+# 1\. \*\*Detect:\*\* Identify an IAM trust failure.
 
-# 2\. \*\*Verify\*\* — Independent peers evaluate the recovery request and known-good trust evidence.
+# 2\. \*\*Verify:\*\* Validate peer identities and known-good trust evidence.
 
-# 3\. \*\*Authorize\*\* — A minimum of three valid peer signatures establishes quorum.
+# 3\. \*\*Authorize:\*\* Collect at least three valid peer signatures.
 
-# 4\. \*\*Recover\*\* — A time-limited Recovery Epoch enables narrowly scoped recovery credentials.
+# 4\. \*\*Recover:\*\* Activate a time-limited Recovery Epoch with scoped credentials.
 
-# 5\. \*\*Audit\*\* — Signed, hash-linked events provide a verifiable record of recovery activity.
+# 5\. \*\*Audit:\*\* Record recovery actions in a signed, hash-linked audit history.
 
-#
+# 
 
-# RECLAIM does not replace IAM during normal operation. It provides an alternative authorization path for controlled recovery when the primary identity authority is untrusted.
+# \## Features
 
-#
+# 
 
-# \## Key Features
+# \- Distributed 3-of-5 recovery authorization
 
-#
+# \- Ed25519 digital signatures
 
-# \- Five-peer distributed authorization with a 3-of-5 quorum.
+# \- Peer identity verification and quarantine
 
-# \- Ed25519-based peer identity and signature verification.
+# \- Trust Capsules for workload integrity evidence
 
-# \- Trust Capsules for known-good workload evidence.
+# \- Time-limited Recovery Epochs
 
-# \- Time-limited Recovery Epochs and scoped credentials.
+# \- Scoped recovery credentials
 
-# \- Peer monitoring, quarantine and recovery simulations.
+# \- Live monitoring and recovery simulations
 
-# \- Hash-linked, signed audit history.
+# \- Verifiable audit history
 
-# \- Live operator console connected to the backend.
+# 
 
-#
+# \## Architecture
 
-# \## Technology Stack
+# 
 
-#
-
-# | Component | Technologies |
+# | Component | Technology |
 
 # |---|---|
 
@@ -70,63 +66,61 @@
 
 # | Frontend | React, TypeScript, Vite |
 
-# | Peer networking | libp2p, Noise, GossipSub |
+# | Peer networking | libp2p |
+
+# | Secure transport | Noise |
+
+# | Message distribution | GossipSub |
 
 # | Cryptography | Ed25519 |
 
-# | Policy engine | Open Policy Agent (OPA) |
+# | Policy engine | Open Policy Agent |
 
 # | Monitoring | Prometheus |
 
-#
+# 
 
 # \## Project Structure
 
-#
+# 
 
 # ```text
 
 # RECLAIM/
 
-# ├── backend/       # PhoenixMesh recovery engine
+# ├── backend/       # Distributed recovery engine
 
-# ├── frontend/      # RECLAIM operator console
+# ├── frontend/      # Operator console
 
-# ├── scripts/       # Backend startup scripts
+# ├── scripts/       # Startup and utility scripts
 
 # ├── tests/         # Integration tests
-
-# ├── .gitignore
 
 # └── README.md
 
 # ```
 
-#
+# 
 
 # \## Getting Started
 
-#
+# 
 
-# \### Prerequisites
+# \### Requirements
 
-#
+# 
 
-# \- Go 1.26.6 or later
+# \- Go 1.26.6
 
 # \- Node.js 20.19+ or 22.12+
 
 # \- npm
 
-#
+# 
 
-# Docker Compose is optional.
+# \### Start the Backend (Windows)
 
-#
-
-# \### 1. Start the Backend (Windows)
-
-#
+# 
 
 # ```powershell
 
@@ -136,19 +130,15 @@
 
 # ```
 
-#
+# 
 
-# The coordinator runs at `http://127.0.0.1:8200`.
+# \### Start the Frontend
 
-#
+# 
 
-# \### 2. Start the Frontend
+# Open another terminal:
 
-#
-
-# Open a second terminal:
-
-#
+# 
 
 # ```powershell
 
@@ -162,39 +152,29 @@
 
 # ```
 
-#
+# 
 
 # Open `http://127.0.0.1:5173` in your browser.
 
-#
+# 
 
-# \### 3. Build the Frontend
+# \## Project Status
 
-#
+# 
 
-# ```powershell
+# RECLAIM is a working prototype demonstrating distributed trust recovery, peer authorization, scoped recovery credentials and audit verification.
 
-# npm run build
+# 
 
-# ```
+# It is not production-ready. Further work is required in areas such as persistent state, operator authentication, key management and deployment hardening.
 
-#
-
-# \## Prototype Status
-
-#
-
-# RECLAIM is a working security-focused prototype. It demonstrates distributed recovery authorization, peer verification, scoped recovery credentials and audit verification.
-
-#
-
-# It is not a production-ready identity system. Production deployment would require additional hardening, secure key management, durable state, authenticated operator access and independently validated workload attestation.
-
-#
+# 
 
 # \---
 
-#
+# 
 
-# \*\*RECLAIM — When trust breaks, reclaim it collectively.\*\*
+# \*\*When trust breaks, reclaim it collectively.\*\*
+
+
 
