@@ -1,186 +1,134 @@
-# RECLAIM — Trust & Recovery Console (prototype frontend)
+# RECLAIM — Identity Recovery Console + PhoenixMesh backend
 
-> When trust breaks, reclaim it collectively.
+RECLAIM is a new operator console for the **PhoenixMesh** backend (decentralized
+recovery for a compromised IAM). Every value it shows comes from the running
+backend, and every button calls a real backend endpoint. It contains no mock
+data.
 
-RECLAIM is a proposed distributed trust and recovery system. When a central
-authority such as an IAM system is compromised, five independent peers verify
-each other with Ed25519 and must reach a **3-of-5 quorum** before a
-**Recovery Epoch** can authorize short-lived, scoped access. A **Trust
-Capsule** is the known-good reference being recovered to, and every
-security-relevant action lands in a hash-linked **audit chain**.
-
-This repository is the **frontend prototype only**:
-
-- **All data is mock data.** It is static, illustrative and labelled as such
-  in the UI. Nothing is fetched from, or sent to, a live system.
-- **The Simulation page runs DEMO SIMULATIONS** against a small in-browser
-  sandbox model. It does not execute attacks, contact a backend, or change the
-  mock snapshot shown on the other pages.
-- **It is not a production security product.**
+```
+reclaim/
+├── backend/            PhoenixMesh (your cloud-p2p project, unchanged — see "Backend changes")
+├── frontend/           The new RECLAIM console (React + TypeScript + Vite + Tailwind)
+├── scripts/
+│   └── start-backend.sh  Linux/macOS launcher (same services and ports as the Windows one)
+├── tests/integration/  Live browser test: UI checked against the real API
+└── docs/
+    ├── FEATURES.md        What each page shows and which endpoint it uses
+    ├── API_INTEGRATION.md Endpoint ↔ UI map, request/response handling
+    ├── LIMITATIONS.md     Unsupported operations and known gaps
+    └── TESTING.md         What was tested, how, and the exact results
+```
 
 ## Requirements
 
-- Node.js **20.19+** or **22.12+** (required by Vite 8)
-- npm 10+
-
-## Run locally
-
-```bash
-npm install          # install dependencies
-npm run dev          # start the dev server → http://localhost:5173
-```
-
-Other scripts:
-
-```bash
-npm run typecheck    # TypeScript project check (tsc -b)
-npm run build        # type-check, then production build into dist/
-npm run preview      # serve the production build → http://localhost:4173
-```
-
-These are the same on Windows (PowerShell or Command Prompt), macOS and Linux.
-
-## Pages
-
-| Route | Page | What it shows |
+| Tool | Version | For |
 |---|---|---|
-| `/` | Overview | System health, IAM status, peer summary, current Recovery Epoch, quorum progress, active incidents, recent activity, event volume |
-| `/peers` | Peer Network | Interactive SVG mesh topology. Select a node or table row to open a details panel with identity, eligibility, vote, latency and recent events. Deep link: `/peers?peer=peer-3` |
-| `/incidents` | Incident Monitoring | Summary, search, severity and status filters, incident table, details panel with event history. Deep link: `/incidents?id=INC-1A7E44C0` |
-| `/recovery` | Recovery | Current epoch, the 8-stage chronological timeline, quorum progress, per-peer votes, previous attempts |
-| `/security` | Security | Trust Capsule and witnesses, quorum requirements, peer verification, current epoch, audit chain integrity, isolated peers, security events |
-| `/simulation` | Simulation | 8 demo scenarios with target selection, results, per-run event log, run history and a resettable sandbox |
+| Go | **1.26.6+** (from `backend/go.mod`) | the backend |
+| Node.js | 20.19+ or 22.12+ | the frontend |
+| Docker (optional) | Compose v2 | the containerised backend with PostgreSQL and OPA |
+| Ollama (optional) | with `llama3.2:3b` | the AI analyst panel |
 
-Simulation scenarios: IAM compromise, rogue peer, replay attack, network
-partition, peer failure, peer restoration, workload tampering and excess
-privilege. Their outcomes depend on the current sandbox state. For example,
-after three peer failures an IAM compromise **stalls**: fewer than 3 peers are
-eligible, so nothing is issued. Restoring a quarantined peer is **rejected**,
-because quarantine is lifted only by an explicit, audited reset.
+## 1. Start the backend
 
-## Project structure
+Pick **one** of these options.
 
-```
-src/
-  components/      Sidebar, Header, StatusBadge, Metric, Panel, PeerTopology,
-                   DataTable, Timeline, EventLog, QuorumMeter
-  layouts/         DashboardLayout (sidebar + header + routed page)
-  pages/           Overview, PeerNetwork, Incidents, Recovery, Security, Simulation
-  data/
-    mockData.ts    ALL mock data (one consistent scenario across every page)
-    simulations.ts Demo scenario definitions + local sandbox model
-  lib/             formatting, status→tone mapping, mock hash generator
-  types/index.ts   Shared domain types
-  routes.ts        Navigation config
-  App.tsx          Routes (pages are code-split)
-  main.tsx         Entry point
-  index.css        Tailwind v4 import + design tokens (@theme)
+**Windows (no Docker)** uses your existing launcher:
+
+```powershell
+cd backend
+powershell -ExecutionPolicy Bypass -File scripts\start-local.ps1 -WithoutAnalyst
 ```
 
-## Replacing mock data with a backend
+- Leave out `-WithoutAnalyst` if Ollama is running with `llama3.2:3b`.
+- Stop the backend with `scripts\stop-local.ps1`.
 
-Components read data only from `src/data/mockData.ts`, using the types in
-`src/types/index.ts`. To connect a real API:
+**Linux / macOS (no Docker):**
 
-1. Fetch responses in the same shapes, or map them into these types.
-2. Replace the exports in `mockData.ts` (e.g. with hooks such as `usePeers()`).
-3. Remove the "mock data" notices: `MockNotice` in `components/Panel.tsx`, the
-   sidebar footer, and the header's Prototype tag.
+```bash
+scripts/start-backend.sh            # automatic recovery ON (backend default)
+scripts/start-backend.sh --manual   # automatic recovery OFF, so you cast votes yourself
+scripts/start-backend.sh stop
+```
 
-No API calls exist in this codebase today. The simulation sandbox in
-`simulations.ts` is a UI demo, not a client for real attack tooling.
+**Docker Compose** (adds PostgreSQL and OPA):
 
-## Design notes — refined
+```bash
+cd backend
+docker compose up --build
+```
 
-*Less, but better.* Every effect has a job.
+Compose publishes the coordinator on **8080** and payment-api on **8082**, not 8200/8202. Set the frontend `.env` to match (see step 2).
 
-**Typography.** One family, Inter (bundled via `@fontsource-variable/inter`),
-used everywhere. Hierarchy comes from weight, size, tracking and leading:
+Ports used by the local launchers:
 
-- page headings 46–80 px at weight 650 with tight tracking
-- section titles 28 px
-- body text 15 px, and ledes 19 px
-- IDs and timestamps stay in Inter, with a slashed zero
-- the `font-display` and `font-mono` utilities are roles, not separate fonts
+| Service | Port |
+|---|---|
+| coordinator | 8200 |
+| normal-iam | 8201 |
+| payment-api | 8202 |
+| ledger | 8203 |
+| peers 1–5 | 8211–8215 (HTTP) and 8311–8315 (libp2p) |
 
-**Colour and light**
+Check the coordinator: `curl http://127.0.0.1:8200/healthz` → `{"status":"ok"}`.
 
-- deep navy ground with a very faint drafting grid and soft ambient light
-- teal marks healthy or verified; amber marks warnings; red marks critical
-  states only
+## 2. Configure and start the frontend
 
-**Surfaces**
+```bash
+cd frontend
+cp .env.example .env        # Windows: copy .env.example .env
+npm install
+npm run dev                 # http://127.0.0.1:5173
+```
 
-- **Diagram stages** (`BlueprintPanel`): rounded, softly lit, with a faint
-  grid.
-- **Inspection surfaces** (`PaperSheet`): one quiet elevated layer per page,
-  with a label/value header row.
-- No cream blocks, crop marks, rulers or outlined numerals. Emphasis comes
-  from small tinted capsules: the eligibility record, the verdict and severity.
+`.env` contains backend URLs only, and no secrets:
 
-**Controls: one component file.** `src/components/Button.tsx` is the only
-place glass reaches the UI:
+| Variable | Local launchers | Docker Compose |
+|---|---|---|
+| `VITE_COORDINATOR_URL` | `http://127.0.0.1:8200` | `http://127.0.0.1:8080` |
+| `VITE_PAYMENT_URL` | `http://127.0.0.1:8202` | `http://127.0.0.1:8082` |
+| `VITE_POLL_INTERVAL_MS` | `3000` | `3000` |
 
-- `Button` / `ButtonLink`, in two variants:
-  - `primary`: teal-tinted glass, one per view (Run simulation, Review open
-    incidents)
-  - `secondary`: clear glass, for navigation and reversible actions
-- Two sizes:
-  - `sm`: 40 px, matching selects and search
-  - `md`: 44 px
-- `IconButton`: round glass, for close and menu.
-- `SegmentedControl`: a glass thumb that slides to the selected option (the
-  severity filter).
-- `GlassSelect`: a native select with a glass finish and its own chevron.
+Production build:
 
-How glass behaves:
+```bash
+npm run build      # type-checks, then writes dist/
+npm run preview    # serves dist/ at http://127.0.0.1:4173
+```
 
-- Layers: a translucent fill with backdrop blur, a restrained top reflection,
-  and a hairline border lit from above.
-- Hover: brightens and lifts 1 px.
-- Press: settles in 90 ms (scales to 0.97, with an inset shadow); release eases
-  back.
-- Panels, tables, cards and the avatar are not glass.
+Vite reads `.env` at build time, so rebuild after changing it.
 
-**Motion.** One easing curve (`--ease-out`) and three durations:
+The console handles missing pieces explicitly:
+- If `VITE_COORDINATOR_URL` is missing, it shows a configuration screen.
+- If the coordinator is unreachable, it shows an "unavailable" screen and retries automatically.
+- If the coordinator stops while you are using it, a banner says so, actions are disabled, and the last real response stays on screen, labelled with its time.
 
-- `--dur-control` 220 ms
-- `--dur-state` 320 ms
-- `--dur-move` 640 ms
+It never falls back to sample data.
 
-Where it is used:
+## 3. Try a recovery
 
-- Pages rise into place on route change.
-- The sidebar and scenario-index highlights glide to the current item.
-- The selected table row grows its accent bar.
-- Detail panels fade in.
-- Everything is disabled under `prefers-reduced-motion`.
+1. **Recovery → Request recovery.** The coordinator opens an epoch for voting.
+2. **Request** a signature from three peers. Each peer checks the authorization and signs it, and the coordinator verifies the signature. After the third, the epoch becomes **ACTIVE**.
+3. **Simulation → IAM compromise.** Wait about 15 s (payment-api caches its normal token), then go to **Recovery → Run payment**. The ledger accepts a credential issued by the recovery epoch.
+4. **Audit → Verify chain.** The coordinator re-verifies every hash and signature.
+5. **Simulation → Reset environment** to start over.
 
-**Depth: the peer network only.** No tilted plane; the drawing stays
-square-on. `DepthStage` publishes the pointer position as `--px` and `--py`.
-These are registered custom properties, so the movement eases rather than
-jumps. Five layers shift by different amounts:
+With automatic recovery on (the backend default), step 3 alone triggers declaration and voting. You can turn it off on the Recovery page.
 
-- ground −3 px
-- shadows +1 px
-- links +3 px
-- hub +5 px
-- peers +8 px
+## Backend changes
 
-What the depth shows:
+**None.** `backend/` is your uploaded `cloud-p2p` folder, byte-for-byte, except:
+- `bin/phoenix.exe` was removed. It is a stale build that the launchers rebuild.
+- `logs/` was removed. It holds runtime logs.
 
-- Live peers sit on a lit, translucent seat, float above a contact shadow and
-  carry a specular highlight.
-- Unreachable peers rest flat. Height means "reachable".
-- Live links are drawn as rods (a dim sheath around a bright core) that cast
-  soft shadows.
-- Hovering or selecting a peer raises it, widens its shadow and sends a signal
-  along its working links.
-- Parallax is off on touch screens and with reduced motion.
+No API contract, cryptographic check, quorum rule, eligibility check or production guard was changed. The integration needed no backend change: the coordinator already sends `Access-Control-Allow-Origin: *`.
 
-## Deploying the build
+The old Next.js dashboard is still in `backend/dashboard/`, untouched. The new console replaces it but does not delete it.
 
-`npm run build` outputs static files to `dist/`. The app uses client-side
-routing (`BrowserRouter`). When hosting it, configure the server to fall back
-to `index.html` for unknown paths so deep links such as `/security` work on
-refresh. `npm run preview` already does this.
+Two things to know about your backend files:
+- 35 of the 60 `.go` files have Windows (CRLF) line endings. This is harmless; normalising them shows no other formatting differences. Git's `core.autocrlf` explains it.
+- The `phoenixmesh-batch*.patch` files are already applied in the working tree. They are kept for reference.
+
+## Read next
+
+- `docs/LIMITATIONS.md` describes what the backend cannot do (for example, there is no authentication on `/api`, and the browser console can't be used in mTLS mode).
+- `docs/TESTING.md` lists exactly what was run.

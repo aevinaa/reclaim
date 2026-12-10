@@ -1,0 +1,139 @@
+name: phoenixmesh
+x-peer-environment: &peer-environment
+  PHOENIX_MODE: peer
+  PHOENIX_LAB: ${PHOENIX_LAB:-true}
+  LISTEN_ADDR: :8080
+  COORDINATOR_URL: http://coordinator:8080
+  MESH_LISTEN_ADDR: /ip4/0.0.0.0/tcp/4001
+  MESH_BOOTSTRAP: /dns4/peer-1/tcp/4001/p2p/12D3KooWSvNFjhdSA4GVZRKActRN4ERSQmezYTbK3SsQ5sBLbfqd,/dns4/peer-2/tcp/4001/p2p/12D3KooWEFvVvVhjCaz3MvyWxCcXwVXaCcAg4EF1VTueGVhjiEy9,/dns4/peer-3/tcp/4001/p2p/12D3KooWGPuTXnvEfEihmxhAzLcL5gpYnSEEdRrzyjosdZArCfnF,/dns4/peer-4/tcp/4001/p2p/12D3KooWRMeQZwEofP4cG9azefyKbDMMR7DbMTYp9f9C5neRCunG,/dns4/peer-5/tcp/4001/p2p/12D3KooWRSsPDE753qQ9uLRLbDmwDes6N48kAita3kViYPYqaoMb
+x-peer: &peer
+  build: .
+  restart: unless-stopped
+  networks: [mesh]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: phoenix
+      POSTGRES_USER: phoenix
+      POSTGRES_PASSWORD: local-demo-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U phoenix -d phoenix"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes: [ledger-data:/var/lib/postgresql/data]
+    networks: [business]
+
+  normal-iam:
+    build: .
+    environment: {PHOENIX_MODE: normal-iam, LISTEN_ADDR: ":8080"}
+    ports: ["127.0.0.1:8081:8080"]
+    networks: [business]
+
+  ledger-service:
+    build: .
+    environment:
+      PHOENIX_MODE: ledger
+      LISTEN_ADDR: :8080
+      COORDINATOR_URL: http://coordinator:8080
+      DATABASE_URL: postgres://phoenix:local-demo-only@postgres:5432/phoenix?sslmode=disable
+    depends_on:
+      postgres: {condition: service_healthy}
+    ports: ["127.0.0.1:8083:8080"]
+    networks: [business, mesh]
+
+  payment-api:
+    build: .
+    environment:
+      PHOENIX_MODE: payment
+      LISTEN_ADDR: :8080
+      IAM_URL: http://normal-iam:8080
+      COORDINATOR_URL: http://coordinator:8080
+      LEDGER_URL: http://ledger-service:8080
+    depends_on: [normal-iam, ledger-service, coordinator]
+    ports: ["127.0.0.1:8082:8080"]
+    networks: [business, mesh]
+
+  coordinator:
+    build: .
+    environment:
+      PHOENIX_MODE: coordinator
+      LISTEN_ADDR: :8080
+      PHOENIX_QUORUM: "3"
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      IAM_URL: http://normal-iam:8080
+      PAYMENT_URL: http://payment-api:8080
+      OPA_URL: http://opa:8181
+      PEER_1_URL: http://peer-1:8080
+      PEER_2_URL: http://peer-2:8080
+      PEER_3_URL: http://peer-3:8080
+      PEER_4_URL: http://peer-4:8080
+      PEER_5_URL: http://peer-5:8080
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [business, mesh]
+
+  peer-1:
+    <<: *peer
+    environment:
+      <<: *peer-environment
+      PEER_ID: peer-1
+      PEER_PRIVATE_SEED_B64: "zjPGJV_-bBTE1wymZYSDdnxRmQu5p2Rtgv4VzWImvYQ"
+    ports: ["127.0.0.1:8101:8080"]
+  peer-2:
+    <<: *peer
+    environment:
+      <<: *peer-environment
+      PEER_ID: peer-2
+      PEER_PRIVATE_SEED_B64: "017E1LFgoFXPaBlBvJi7uJ324Orp_kIXJpD6z1395Ms"
+    ports: ["127.0.0.1:8102:8080"]
+  peer-3:
+    <<: *peer
+    environment:
+      <<: *peer-environment
+      PEER_ID: peer-3
+      PEER_PRIVATE_SEED_B64: "PJr_bVnAvcbZbLa9t2122YKa99gkGIIwLKaZ3CxQnEU"
+    ports: ["127.0.0.1:8103:8080"]
+  peer-4:
+    <<: *peer
+    environment:
+      <<: *peer-environment
+      PEER_ID: peer-4
+      PEER_PRIVATE_SEED_B64: "mAoXdyB47y-RP9JCnhVRBg6z12Gb7mkH77bjZ7HeQh4"
+    ports: ["127.0.0.1:8104:8080"]
+  peer-5:
+    <<: *peer
+    environment:
+      <<: *peer-environment
+      PEER_ID: peer-5
+      PEER_PRIVATE_SEED_B64: "skhC3GlydSKgcC4B8s__8ITTms4ESpj0j8VpSsGlGa0"
+    ports: ["127.0.0.1:8105:8080"]
+
+  opa:
+    image: openpolicyagent/opa:1.9.0-static
+    command: ["run", "--server", "/policy"]
+    volumes: ["./policy:/policy:ro"]
+    ports: ["127.0.0.1:8181:8181"]
+    networks: [mesh]
+
+  prometheus:
+    image: prom/prometheus:v3.6.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes: ["./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+    networks: [mesh]
+
+  dashboard:
+    build: ./dashboard
+    depends_on: [coordinator, payment-api]
+    ports: ["127.0.0.1:3000:3000"]
+    networks: [mesh]
+
+networks:
+  mesh: {internal: false}
+  business: {internal: false}
+volumes:
+  ledger-data:

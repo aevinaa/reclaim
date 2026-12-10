@@ -1,0 +1,8 @@
+.git
+.tools
+bin
+dashboard/node_modules
+dashboard/.next
+dashboard/*.tsbuildinfo
+data
+*.log

@@ -1,8 +1,37 @@
-node_modules
-dist
-*.tsbuildinfo
-.vite
-.DS_Store
-*.log
+
+# Environment variables and secrets
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+
+# Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Go
+*.exe
+*.test
+*.out
+
+# Logs and databases
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
