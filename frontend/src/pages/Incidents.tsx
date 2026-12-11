@@ -1,3 +1,4 @@
+
 import { useState } from 'react'
 import { api } from '../api/gateway'
 import { useResource } from '../api/Live'
@@ -133,15 +134,23 @@ function Issuers() {
                     <span className="font-mono text-ink">{k.kid}</span>
                     {k.distrust ? k.distrust.status.map((s) => <Badge key={s} tone={s === 'PENDING' ? 'warn' : 'crimson'}>{s === 'PENDING' ? 'DISTRUST PENDING' : `DISTRUSTED — ${s}`}</Badge>) : <Badge tone="ok">TRUSTED</Badge>}
                   </div>
-                  {k.distrust ? (
+
+                  {k.distrust && (
                     <p className="text-[13px] text-muted">
                       {k.distrust.explanation}
                       {k.distrust.receipt && ` Ledger trust_seq ${k.distrust.receipt.trust_seq}; transactions up to #${k.distrust.receipt.fence_txn_seq} were committed before it.`}
                     </p>
-                  ) : (
-                    <SigningFlow action="issuer-compromise" params={{ kid: k.kid, reason: 'signing key compromise' }} submitPath={`/api/v2/issuers/${k.kid}/compromise`} label="Prepare ISSUER_COMPROMISE" danger
-                      disabled={!can('issuer:declare-compromise')} disabledReason="requires the Security Analyst role" />
                   )}
+
+                  <SigningFlow
+                    action="issuer-compromise"
+                    params={{ kid: k.kid, reason: 'signing key compromise' }}
+                    submitPath={`/api/v2/issuers/${k.kid}/compromise`}
+                    label="Prepare ISSUER_COMPROMISE"
+                    danger
+                    disabled={!can('issuer:declare-compromise')}
+                    disabledReason="requires the Security Analyst role"
+                  />
                 </div>
               ))}
             </div>

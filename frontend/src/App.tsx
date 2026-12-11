@@ -5,6 +5,7 @@ import { LiveProvider } from './api/Live'
 import { SessionProvider, useSession } from './api/Session'
 import { Layout, Loading } from './components/Shell'
 import { Login } from './pages/Login'
+import { NetworkBackground } from './components/NetworkBackground'
 import { Overview } from './pages/Overview'
 
 const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) => lazy(() => load().then((m) => ({ default: m[name] })))
@@ -40,7 +41,10 @@ export function App() {
   return (
     <SessionProvider>
       <BrowserRouter>
-        <Gate />
+        <div className="rc-site">
+          <NetworkBackground />
+          <Gate />
+        </div>
       </BrowserRouter>
     </SessionProvider>
   )

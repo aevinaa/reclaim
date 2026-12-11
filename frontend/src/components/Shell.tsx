@@ -1,35 +1,44 @@
 import { Suspense, useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
-import { FlaskConical, LogOut, Menu, ServerCrash, X } from 'lucide-react'
+import { LogOut, Menu, ServerCrash, X } from 'lucide-react'
 import { STALE_MS, useLive } from '../api/Live'
 import { useSession } from '../api/Session'
 import { Dot } from './ui'
 
 export const NAV = [
-  { to: '/', label: 'Overview' },
-  { to: '/network', label: 'Peer Network' },
-  { to: '/incidents', label: 'Incidents' },
-  { to: '/recovery', label: 'Recovery' },
-  { to: '/security', label: 'Security' },
-  { to: '/lab', label: 'Lab' },
+  { to: '/', label: 'Overview', sub: 'Overview' },
+  { to: '/network', label: 'Network', sub: 'Network' },
+  { to: '/incidents', label: 'Incidents', sub: 'Incidents' },
+  { to: '/recovery', label: 'Recovery', sub: 'Recovery' },
+  { to: '/lab', label: 'Simulation', sub: 'Simulation' },
+  { to: '/security', label: 'Audit', sub: 'Audit' },
 ] as const
 
 export function Logo() {
   return (
-    <span className="flex items-center gap-3">
-      <svg viewBox="0 0 32 26" className="h-6 w-7" aria-hidden>
-        <path d="M2 25 L16 1 L24 1 L10 25 Z" fill="#e0444f" />
-        <path d="M12 25 L24 5 L30 5 L18 25 Z" fill="#8f1f2b" />
+    <span className="rc-logo" aria-label="RECLAIM">
+      <svg viewBox="0 0 150 54" role="img" aria-hidden="true">
+        <defs>
+          <linearGradient id="rc-logo-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stopColor="#8b75ff" />
+            <stop offset=".48" stopColor="#20e7df" />
+            <stop offset="1" stopColor="#3678c8" />
+          </linearGradient>
+        </defs>
+        <g fill="none" stroke="url(#rc-logo-grad)" strokeWidth=".8" opacity=".9">
+          <ellipse cx="48" cy="27" rx="43" ry="17" transform="rotate(-13 48 27)" />
+          <ellipse cx="48" cy="27" rx="43" ry="11" transform="rotate(17 48 27)" />
+          <ellipse cx="48" cy="27" rx="31" ry="22" transform="rotate(55 48 27)" />
+          <path d="M5 28 Q45 -2 91 18 M7 34 Q50 7 91 30 M11 17 Q46 48 91 37 M17 9 Q55 49 83 43 M3 25 L93 25 M13 42 L80 8" />
+        </g>
+        <text x="8" y="31" fill="#a7a0ff" fontSize="14" fontFamily="Orbitron, sans-serif" letterSpacing="1.5">RECLAIM</text>
       </svg>
-      <span className="text-[17px] font-semibold tracking-[0.08em] text-ink">RECLAIM</span>
     </span>
   )
 }
 
 function navClass({ isActive }: { isActive: boolean }) {
-  return `rounded-full px-3.5 py-1.5 text-[14px] font-medium transition-colors duration-200 ${
-    isActive ? 'bg-crimson/[0.18] text-[#ffd9db] ring-1 ring-inset ring-crimson/35' : 'text-muted hover:text-ink'
-  }`
+  return `rc-nav-item ${isActive ? 'active' : ''}`
 }
 
 function StreamIndicator() {
@@ -38,7 +47,7 @@ function StreamIndicator() {
   const tone = error || stale ? 'crimson' : stream === 'live' ? 'ok' : 'warn'
   const label = error ? 'Gateway unreachable' : stale ? 'STALE' : stream === 'live' ? 'Live' : 'Polling'
   return (
-    <span className="hidden items-center gap-2 rounded-full px-3 py-1.5 text-[13px] text-muted ring-1 ring-inset ring-line sm:flex" title="Server-sent events from /api/v2/events; polling every 3 s when the stream is down">
+    <span className={`rc-stream ${error || stale ? 'is-stale' : ''}`} title="Server-sent events from /api/v2/events; polling every 3 s when the stream is down">
       <Dot tone={tone} pulse={tone === 'ok'} />
       {label}
     </span>
@@ -47,15 +56,15 @@ function StreamIndicator() {
 
 function OperatorMenu() {
   const { session, logout } = useSession()
-  if (!session) return null
+  if (!session) return <NavLink to="/login" className="rc-login">Login<span aria-hidden="true">Login</span></NavLink>
   return (
-    <span className="flex items-center gap-2">
-      <span className="hidden text-right text-[13px] leading-tight md:block">
-        <span className="block text-ink">{session.display_name || session.operator_id}</span>
-        <span className="block text-faint">{session.roles.join(', ')}</span>
+    <span className="rc-operator">
+      <span className="rc-operator-copy">
+        <span>{session.display_name || session.operator_id}</span>
+        <small>{session.roles.join(', ')}</small>
       </span>
-      <button type="button" onClick={() => void logout()} className="flex h-9 w-9 items-center justify-center rounded-full text-muted hover:bg-white/[0.06] hover:text-ink" aria-label="Log out" title="Log out">
-        <LogOut className="h-[18px] w-[18px]" />
+      <button type="button" onClick={() => void logout()} className="rc-logout" aria-label="Log out" title="Log out">
+        <LogOut size={18} />
       </button>
     </span>
   )
@@ -66,25 +75,18 @@ function Banners() {
   return (
     <>
       {state?.lab_mode && (
-        <div role="status" className="border-b border-violet/30 bg-violet/[0.12] px-5 py-2 text-[13.5px] text-[#e3dcff]">
-          <div className="mx-auto flex max-w-[1240px] items-center gap-2">
-            <FlaskConical className="h-4 w-4" aria-hidden />
-            LAB MODE — simulations are enabled. Simulated effects are marked SIMULATED everywhere. Do not run lab mode where it matters.
-          </div>
+        <div role="status" className="rc-banner rc-banner-lab">
+          LAB MODE — simulations are enabled. Simulated effects are marked SIMULATED everywhere. Do not run lab mode where it matters.
         </div>
       )}
       {error && (
-        <div role="alert" className="border-b border-crimson/30 bg-crimson/[0.1] px-5 py-2.5 text-[14px] text-[#ffd9db]">
-          <div className="mx-auto flex max-w-[1240px] flex-wrap items-center gap-x-3 gap-y-1">
-            <ServerCrash className="h-4 w-4" aria-hidden />
-            <span>
-              Backend unreachable ({error}).{' '}
-              {fetchedAt ? `Data on screen is STALE — last received ${new Date(fetchedAt).toLocaleTimeString()}.` : 'No data received yet.'} Actions that depend on current state are disabled.
-            </span>
-            <button type="button" onClick={refresh} className="ml-auto underline underline-offset-4">
-              Retry now
-            </button>
-          </div>
+        <div role="alert" className="rc-banner rc-banner-error">
+          <ServerCrash size={16} aria-hidden />
+          <span>
+            Backend unreachable ({error}).{' '}
+            {fetchedAt ? `Data on screen is STALE — last received ${new Date(fetchedAt).toLocaleTimeString()}.` : 'No data received yet.'} Actions that depend on current state are disabled.
+          </span>
+          <button type="button" onClick={refresh}>Retry now</button>
         </div>
       )}
     </>
@@ -94,41 +96,31 @@ function Banners() {
 export function Layout() {
   const [open, setOpen] = useState(false)
   return (
-    <div className="min-h-screen">
-      <header className="sticky top-0 z-40 border-b border-line bg-[#0e0d0f]/80 backdrop-blur-xl">
-        <div className="mx-auto flex h-16 max-w-[1240px] items-center gap-6 px-5">
-          <NavLink to="/" aria-label="RECLAIM overview">
-            <Logo />
-          </NavLink>
-          <nav className="hidden flex-1 items-center gap-1 lg:flex" aria-label="Main">
-            {NAV.map((n) => (
-              <NavLink key={n.to} to={n.to} end={n.to === '/'} className={navClass}>
-                {n.label}
-              </NavLink>
-            ))}
-          </nav>
-          <div className="ml-auto flex items-center gap-2">
-            <StreamIndicator />
-            <OperatorMenu />
-            <button type="button" className="flex h-9 w-9 items-center justify-center rounded-full text-muted hover:bg-white/[0.06] lg:hidden" aria-label="Menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-              {open ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-            </button>
-          </div>
+    <div className="min-h-screen rc-app">
+      <header className="rc-header">
+        <NavLink to="/" aria-label="RECLAIM overview"><Logo /></NavLink>
+        <nav className="rc-nav" aria-label="Main">
+          {NAV.map((n) => (
+            <NavLink key={n.to} to={n.to} end={n.to === '/'} className={navClass}>
+              <span>{n.label}</span><small aria-hidden="true">{n.sub}</small>
+            </NavLink>
+          ))}
+        </nav>
+        <div className="rc-header-right">
+          <StreamIndicator />
+          <OperatorMenu />
+          <button type="button" className="rc-mobile-menu" aria-label="Menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            {open ? <X size={19} /> : <Menu size={19} />}
+          </button>
         </div>
-        {open && (
-          <nav className="border-t border-line px-5 py-3 lg:hidden" aria-label="Main">
-            <div className="flex flex-wrap gap-1">
-              {NAV.map((n) => (
-                <NavLink key={n.to} to={n.to} end={n.to === '/'} className={navClass} onClick={() => setOpen(false)}>
-                  {n.label}
-                </NavLink>
-              ))}
-            </div>
-          </nav>
-        )}
       </header>
+      {open && (
+        <nav className="rc-mobile-nav" aria-label="Main">
+          {NAV.map((n) => <NavLink key={n.to} to={n.to} end={n.to === '/'} className={navClass} onClick={() => setOpen(false)}><span>{n.label}</span><small aria-hidden="true">{n.sub}</small></NavLink>)}
+        </nav>
+      )}
       <Banners />
-      <main className="mx-auto max-w-[1240px] px-5 pb-24 pt-10">
+      <main className="rc-main">
         <Suspense fallback={<Loading />}>
           <Outlet />
         </Suspense>
@@ -138,9 +130,5 @@ export function Layout() {
 }
 
 export function Loading({ what = 'Loading' }: { what?: string }) {
-  return (
-    <p role="status" className="py-16 text-center text-[14px] text-muted">
-      {what}…
-    </p>
-  )
+  return <p role="status" className="py-16 text-center text-muted">{what}…</p>
 }

@@ -61,3 +61,7 @@ Thumbs.db
 audit-export*.json
 *.trace
 *.tmp
+
+# Local frontend backups
+frontend-backup/
+frontend-original/

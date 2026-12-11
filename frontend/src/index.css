@@ -1,191 +1,180 @@
+/* RECLAIM console — Version 5 visual design (black/cyan) on the original functional console.
+   Orbitron and Rajdhani are self-hosted via @fontsource (imported in main.tsx). */
 @import 'tailwindcss';
 
-/*
- * RECLAIM — visual system
- *
- * Deep charcoal ground, one restrained crimson accent, glass surfaces with
- * hairline borders, and a faint red ambient light. One type family (Inter)
- * throughout; hierarchy comes from size and weight. Body text never goes
- * below 13 px.
- */
-
 @theme {
-  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
-
-  --color-canvas: #0c0b0d;
-  --color-raised: #141215;
-  --color-ink: #f1edea;
-  --color-muted: #a7a0a3;
-  --color-faint: #716a6d;
-  --color-line: rgb(255 255 255 / 0.08);
-  --color-line-strong: rgb(255 255 255 / 0.14);
-
-  --color-crimson: #e0444f;
-  --color-crimson-soft: #f07a82;
-  --color-crimson-deep: #8f1f2b;
-  --color-ok: #58b98b;
-  --color-warn: #d9a64e;
-  --color-violet: #9a90e0;
-
-  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --font-sans: 'Rajdhani', 'Arial Narrow', ui-sans-serif, sans-serif;
+  --font-mono: 'Rajdhani', ui-monospace, monospace;
+  --color-canvas: #030609;
+  --color-raised: #07191e;
+  --color-ink: #e8f7f8;
+  --color-muted: #a6c4c8;
+  --color-faint: #6e9299;
+  --color-line: rgb(35 217 222 / 0.22);
+  --color-line-strong: rgb(35 217 222 / 0.45);
+  --color-crimson: #ff5573;
+  --color-crimson-soft: #ff91a5;
+  --color-crimson-deep: #a82949;
+  --color-ok: #39e0b3;
+  --color-warn: #ffca69;
+  --color-violet: #a18aff;
 }
-
-:root {
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  color-scheme: dark;
-}
-
-@layer base {
-  html {
-    background: var(--color-canvas);
-  }
-  body {
-    margin: 0;
-    min-height: 100vh;
-    background: var(--color-canvas);
-    color: var(--color-ink);
-    font-family: var(--font-sans);
-    font-size: 15px;
-    line-height: 1.6;
-    letter-spacing: -0.006em;
-    font-feature-settings: 'cv11', 'ss01', 'ss03';
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-  ::selection {
-    background: rgb(224 68 79 / 0.35);
-  }
-  :focus-visible {
-    outline: 2px solid rgb(240 122 130 / 0.85);
-    outline-offset: 2px;
-  }
-  button {
-    cursor: pointer;
-  }
-  button:disabled {
-    cursor: not-allowed;
-  }
-}
-
-/* IDs, hashes and timestamps: same family, slashed zero, tabular figures. */
-.font-mono {
-  font-variant-numeric: slashed-zero tabular-nums;
-  letter-spacing: 0;
-}
-
-/* Ambient light: a dim crimson pool low on the right and a thin arc, fixed
-   behind everything. Purely atmospheric; no information. */
-.ambient {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
+:root { color-scheme: dark; --rc-cyan:#23e4df; --rc-teal:#0a2930; }
+html, body, #root { min-height:100%; background:#030609; }
+body {
+  margin:0; min-height:100vh; color:#e8f7f8;
+  font-family:'Rajdhani','Arial Narrow',sans-serif; font-size:17px; line-height:1.35;
+  letter-spacing:.025em; -webkit-font-smoothing:antialiased;
   background:
-    radial-gradient(60% 55% at 100% 100%, rgb(160 30 45 / 0.22), transparent 70%),
-    radial-gradient(40% 40% at 0% 0%, rgb(120 25 35 / 0.08), transparent 70%),
-    linear-gradient(180deg, #0e0c0f 0%, #0b0a0c 100%);
+    radial-gradient(ellipse at 50% 45%, rgba(0,45,54,.18), transparent 65%),
+    #030609;
 }
 
-/* Glass surface for panels. Used for real groupings only. */
-@utility glass-panel {
-  position: relative;
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.045) 0%, rgb(255 255 255 / 0.018) 100%);
-  border: 1px solid var(--color-line);
-  border-radius: 16px;
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.05),
-    0 24px 60px -40px rgb(0 0 0 / 0.9);
+#root { position:relative; z-index:1; }
+::selection { background:rgba(0,225,220,.3); }
+:focus-visible { outline:2px solid #24e7df; outline-offset:3px; }
+button { cursor:pointer; }
+button:disabled { cursor:not-allowed; }
+.font-mono { font-variant-numeric:tabular-nums; letter-spacing:.035em; }
+.rc-app { position:relative; min-height:100vh; }
+.rc-header {
+  height:70px; display:flex; align-items:center; gap:clamp(20px,4vw,72px);
+  padding:0 clamp(18px,3vw,44px); border-bottom:1px solid rgba(18,190,194,.22);
+  background:rgba(2,6,9,.84); position:sticky; top:0; z-index:40;
+}
+.rc-logo { display:inline-flex; width:150px; min-width:150px; align-items:center; }
+.rc-logo svg { width:100%; height:auto; overflow:visible; filter:drop-shadow(0 0 7px rgba(0,220,225,.22)); }
+.rc-nav { display:flex; flex:1; align-items:center; justify-content:space-evenly; gap:clamp(8px,2vw,30px); }
+.rc-nav-item { position:relative; display:flex; align-items:center; justify-content:center; min-width:76px; height:30px; color:#e8e8ee; text-decoration:none; text-transform:uppercase; font-family:'Orbitron',sans-serif; font-size:10px; letter-spacing:.035em; white-space:nowrap; line-height:1; transition:color .2s; }
+.rc-nav-item > span { position:relative; z-index:1; }
+.rc-nav-item small { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font:500 10px 'Orbitron',sans-serif; color:#23e4df; opacity:.82; text-transform:uppercase; transform:translate(0.6px, 1.2px); pointer-events:none; }
+.rc-nav-item:hover, .rc-nav-item.active { color:#28e8e2; text-shadow:0 0 12px rgba(0,220,220,.4); }
+.rc-nav-item.active small { color:#75fff7; }
+.rc-header-right { display:flex; align-items:center; gap:14px; }
+.rc-login { display:flex; flex-direction:column; align-items:center; color:#f4f7f8; font:500 11px 'Orbitron',sans-serif; text-decoration:none; text-transform:uppercase; }
+.rc-login span { color:#23e4df; }
+.rc-operator { display:flex; align-items:center; gap:10px; }
+.rc-operator-copy { display:flex; flex-direction:column; text-align:right; color:#edfafa; font:500 12px 'Rajdhani',sans-serif; }
+.rc-operator-copy small { color:#7da5aa; font-size:11px; }
+.rc-logout, .rc-mobile-menu { color:#9fc5c9; background:none; border:0; padding:7px; }
+.rc-stream { display:flex; align-items:center; gap:7px; color:#a6c4c8; font:10px 'Orbitron',sans-serif; text-transform:uppercase; }
+.rc-stream.is-stale { color:#ff7e8b; }
+.rc-mobile-menu, .rc-mobile-nav { display:none; }
+.rc-main { max-width:1500px; margin:0 auto; padding:34px clamp(18px,3.8vw,58px) 80px; }
+.rc-banner { padding:9px 24px; font-size:14px; letter-spacing:.04em; background:rgba(5,30,35,.94); border-bottom:1px solid rgba(35,217,222,.35); color:#baf9f5; }
+.rc-banner-error { display:flex; gap:10px; align-items:center; color:#ffb6bd; border-color:rgba(255,85,115,.5); }
+.rc-banner-error button { margin-left:auto; text-decoration:underline; }
+
+/* Match the reference's geometric, uppercase page heading. */
+.eyebrow { display:none !important; }
+.display { font-family:'Orbitron','Rajdhani',sans-serif !important; font-weight:400 !important; font-size:clamp(30px,4vw,48px) !important; line-height:1.12 !important; letter-spacing:.015em !important; text-transform:uppercase; color:#f0f5f7 !important; }
+.rc-main h1 + p, .rc-main header p:not(.eyebrow) { font-family:'Orbitron','Rajdhani',sans-serif; text-transform:uppercase; letter-spacing:.045em; color:#c2d9dc; font-size:clamp(13px,1.4vw,17px); line-height:1.25; }
+.rc-main header.fade-in { padding-top:30px !important; padding-bottom:28px !important; gap:14px !important; }
+.glass-panel {
+  position:relative; background:rgba(5,29,35,.78) !important; border:1px solid rgba(24,211,214,.38) !important;
+  border-radius:2px !important; backdrop-filter:blur(8px) saturate(125%) !important;
+  box-shadow:0 0 22px rgba(0,190,195,.06), inset 0 0 26px rgba(0,190,195,.045) !important;
+}
+.glass-panel > div:first-child { border-color:rgba(25,205,210,.2); }
+.glass-panel h2 { font-family:'Orbitron','Rajdhani',sans-serif !important; text-transform:uppercase; letter-spacing:.055em !important; font-size:14px !important; color:#e8f7f8 !important; }
+.glass-panel p, .glass-panel label, .glass-panel dt, .glass-panel dd, .glass-panel li { letter-spacing:.02em; }
+.rc-main input, .rc-main select, .rc-main textarea {
+  background:rgba(0,9,13,.72) !important; border:1px solid rgba(29,201,206,.35) !important;
+  border-radius:1px !important; color:#e7f8f8 !important; box-shadow:none !important;
+}
+.rc-main input:focus, .rc-main select:focus, .rc-main textarea:focus { border-color:#23e4df !important; outline:none; box-shadow:0 0 0 1px rgba(35,228,223,.3) !important; }
+button[class*="bg-crimson"], button[class*="bg-crimson"]:not(:disabled) {
+  border-radius:2px !important; background:#d9324e !important; box-shadow:0 0 16px rgba(217,50,78,.16) !important;
+}
+button[class*="rounded-lg"], button[class*="rounded-full"] { border-radius:2px !important; }
+[class*="ring-line"], [class*="border-line"] { --tw-ring-color:rgba(35,217,222,.22); }
+table { border-collapse:collapse; }
+th { font-family:'Orbitron','Rajdhani',sans-serif; text-transform:uppercase; letter-spacing:.04em; font-size:11px; color:#d5f1f2; }
+td, th { border-color:rgba(35,217,222,.17) !important; }
+.rc-main .rounded-lg, .rc-main .rounded-md { border-radius:2px !important; }
+.rc-main .bg-black\\/30 { background:rgba(0,8,12,.75) !important; }
+@media (max-width:900px) {
+  .rc-header { gap:12px; }
+  .rc-logo { width:118px; min-width:118px; }
+  .rc-nav { gap:10px; }
+  .rc-nav-item { font-size:8px; min-width:58px; }
+  .rc-nav-item small { font-size:8px; }
+}
+@media (max-width:700px) {
+  .rc-header { height:64px; justify-content:space-between; }
+  .rc-nav { display:none; }
+  .rc-mobile-menu { display:block; }
+  .rc-mobile-nav { display:flex; flex-wrap:wrap; justify-content:space-around; gap:14px; padding:14px; background:rgba(2,8,11,.96); border-bottom:1px solid rgba(35,217,222,.25); }
+  .rc-main { padding-top:22px; }
+  .rc-operator-copy { display:none; }
+}
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; } }
+
+/* Login page */
+.rc-login-page { min-height:100vh; }
+.rc-login-header { position:relative; }
+.rc-login-main { padding-top:46px; }
+.rc-login-intro { padding:24px 0 28px; }
+.rc-login-intro p { margin-top:10px; }
+.rc-login-panel {
+  display:grid; grid-template-columns:minmax(260px,.9fr) minmax(320px,1.1fr);
+  gap:clamp(28px,5vw,76px); align-items:center;
+  min-height:300px; padding:clamp(24px,4vw,54px);
+}
+.rc-login-panel-copy h2 {
+  margin:12px 0 10px; font:400 clamp(21px,2vw,28px) 'Orbitron','Rajdhani',sans-serif;
+  text-transform:uppercase; letter-spacing:.025em;
+}
+.rc-login-panel-copy > p { max-width:460px; color:#a9c7ca; font-size:17px; }
+.rc-section-kicker { color:#27e4df; font:10px 'Orbitron',sans-serif; letter-spacing:.13em; }
+.rc-login-decoration { display:flex; flex-wrap:wrap; gap:10px 20px; margin-top:34px; color:#4d9fa5; font:9px 'Orbitron',sans-serif; letter-spacing:.1em; }
+.rc-login-decoration span + span::before { content:'//'; color:#19c9c9; margin-right:18px; }
+.rc-login-form { display:grid; gap:16px; max-width:570px; width:100%; }
+.rc-login-form label { display:grid; gap:6px; color:#b7d2d5; font:12px 'Orbitron',sans-serif; text-transform:uppercase; letter-spacing:.04em; }
+.rc-login-form input { min-height:43px; padding:9px 12px; font:16px 'Rajdhani',sans-serif; }
+.rc-login-submit { min-height:45px; }
+.rc-login-message { padding:10px 13px; border:1px solid; font-size:14px; }
+.rc-login-warning { color:#ffce73; border-color:rgba(255,206,115,.4); background:rgba(255,206,115,.07); }
+.rc-login-error { color:#ff9ca9; border-color:rgba(255,85,115,.45); background:rgba(255,85,115,.07); }
+.rc-login-footnote { color:#638f95; font:9px 'Orbitron',sans-serif; letter-spacing:.06em; }
+@media(max-width:760px) {
+  .rc-login-header { gap:10px; }
+  .rc-login-header .rc-nav { display:none; }
+  .rc-login-panel { grid-template-columns:1fr; gap:24px; }
+  .rc-login-decoration { margin-top:18px; }
 }
 
-/* Hairline-separated section inside a panel. */
-@utility hairline {
-  border-color: var(--color-line);
-}
 
-/* Small uppercase label above headings. */
-@utility eyebrow {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--color-muted);
-}
+/* Animation utilities from the original console, used by ui.tsx: the busy spinner on
+   buttons (spin), the live-status dot (pulse-soft) and page entry (fade-in).
+   Version 5's stylesheet had dropped them, which silently disabled those loading states. */
+:root { --ease: cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes rc-fade { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+@utility fade-in { animation: rc-fade 480ms var(--ease) both; }
+@keyframes rc-pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+@utility pulse-soft { animation: rc-pulse 2.2s ease-in-out infinite; }
+@keyframes rc-spin { to { transform: rotate(360deg); } }
+@utility spin { animation: rc-spin 900ms linear infinite; }
 
-/* Page title: light weight, generous size. */
-@utility display {
-  font-weight: 300;
-  letter-spacing: -0.025em;
-  line-height: 1.08;
+/* Network background (Vanta NET, or the static mesh when it cannot run).
+   Only these background layers are dimmed; page content, text and panels keep full opacity. */
+:root { --rc-mesh-opacity: .15; }
+.rc-site { position:relative; isolation:isolate; min-height:100vh; background:transparent; }
+.rc-network-background, .rc-network-fallback {
+  position:fixed; inset:0; z-index:-1; pointer-events:none;
 }
-
-@keyframes rc-fade {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
+.rc-network-background { opacity:var(--rc-mesh-opacity); }
+.rc-network-background canvas { display:block !important; width:100% !important; height:100% !important; pointer-events:none; }
+.rc-network-fallback {
+  opacity:var(--rc-mesh-opacity);
+  background:url('/network-mesh.svg') center / cover no-repeat;
+  transition:opacity .6s ease;
 }
-@utility fade-in {
-  animation: rc-fade 480ms var(--ease) both;
-}
-
-@keyframes rc-float {
-  0%,
-  100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-6px);
-  }
-}
-@utility float {
-  animation: rc-float 7s ease-in-out infinite;
-}
-
-@keyframes rc-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.35;
-  }
-}
-@utility pulse-soft {
-  animation: rc-pulse 2.2s ease-in-out infinite;
-}
-
-@keyframes rc-dash {
-  to {
-    stroke-dashoffset: -40;
-  }
-}
-@utility flow {
-  stroke-dasharray: 2 18;
-  animation: rc-dash 1.6s linear infinite;
-}
-
-@keyframes rc-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@utility spin {
-  animation: rc-spin 900ms linear infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-  }
+.rc-network-fallback.is-hidden { opacity:0; }
+.rc-app, .rc-login-page { position:relative; z-index:1; background:transparent !important; }
+.rc-header { background:rgba(2,6,9,.9) !important; }
+/* Panels stay readable over the mesh: near-opaque fill, light blur. */
+.rc-login-panel, .glass-panel {
+  background:rgba(5,24,29,.9) !important;
+  backdrop-filter:blur(4px) saturate(115%) !important;
 }

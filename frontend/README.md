@@ -21,3 +21,11 @@ npm run e2e              # Playwright against the real system (tests/e2e/README.
 | `src/lib/` | formatting and event classification |
 
 There is no mock or sample data. Every value comes from the backend and carries an "as of" time; on a failed refresh the old value stays only when labelled STALE, and actions that depend on it are disabled. Session data is held in memory only (nothing in `localStorage`). The console never decides authorization: buttons follow the session's permissions, and every service re-checks them.
+
+## Visual design (Version 5) and the network background
+
+The console uses the Version 5 black/cyan design: Orbitron and Rajdhani (self-hosted via `@fontsource`), and an animated network mesh behind every page (`src/components/NetworkBackground.tsx`).
+
+- The mesh is **Vanta NET 0.5.24 on Three.js r134**, installed from npm and loaded lazily as separate chunks served by the gateway. They are not loaded from a CDN: the gateway's Content-Security-Policy allows scripts, styles and fonts only from `'self'`.
+- Its intensity is one variable: `--rc-mesh-opacity` in `src/index.css` (default `.15`). Only the background layer is dimmed; text and panels keep full opacity.
+- If the chunks fail to load, WebGL is unavailable, or the user prefers reduced motion, a static mesh image (`public/network-mesh.svg`) is shown at the same opacity. The background never receives pointer events.
