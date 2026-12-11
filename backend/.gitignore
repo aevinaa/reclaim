@@ -1,0 +1,31 @@
+# Environment variables - never push secrets
+.env
+.env.*
+!.env.example
+*.env
+
+# Tools & binaries
+.tools/
+bin/
+
+# Node
+node_modules/
+.next/
+*.tsbuildinfo
+
+# Data & secrets
+*.db
+*.log
+data/
+secrets/
+*.seed
+*.key
+*.pem
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

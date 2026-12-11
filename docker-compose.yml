@@ -1,0 +1,224 @@
+# RECLAIM v2 — Docker Compose profile (ARCHITECTURE_V2 §14).
+#
+#   docker compose build
+#   docker compose run --rm tools init --dir /deploy --policy /app/policy      # once: keys, certificates, EA documents
+#   docker compose run --rm -it tools ea enroll-operator --dir /deploy ...     # per operator (see README)
+#   docker compose run --rm tools ea capsule create --dir /deploy --binary /usr/local/bin/phoenix --config /deploy/public/payment-config.json
+#   docker compose up -d                       # RECLAIM_LAB_MODE=true docker compose up -d   for lab mode
+#   console: https://127.0.0.1:8443
+#
+# Every service mounts ONLY its own secrets sub-directory of the init volume
+# (volume subpath, Docker Engine ≥ 26 / Compose ≥ 2.27), the public EA documents
+# read-only, and its own state volume. No plaintext listener; mTLS everywhere.
+
+name: reclaim
+
+x-svc: &svc
+  image: reclaim:v2
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  environment: &env
+    RECLAIM_PUBLIC: /public
+    RECLAIM_POLICY: /app/policy
+    RECLAIM_SECRETS: /run/secrets/svc
+    RECLAIM_STATE: /state
+    RECLAIM_LAB_MODE: ${RECLAIM_LAB_MODE:-false}
+    RECLAIM_ADDRS: coordinator=https://coordinator:9100,peer-1=https://peer-1:9200,peer-2=https://peer-2:9200,peer-3=https://peer-3:9200,peer-4=https://peer-4:9200,peer-5=https://peer-5:9200,ledger-service=https://ledger-service:9400,payment-api=https://payment-api:9500,normal-iam=https://normal-iam:9600
+
+x-public: &public
+  type: volume
+  source: deploy
+  target: /public
+  read_only: true
+  volume: { subpath: public, nocopy: true }
+
+x-peer: &peer
+  <<: *svc
+  networks: [mesh]
+  healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "https://localhost:9200"], interval: 10s, timeout: 5s, retries: 5 }
+
+services:
+  tools:
+    image: reclaim:v2
+    build: { context: ., dockerfile: Dockerfile }
+    entrypoint: ["/usr/local/bin/reclaim"]
+    profiles: ["tools"]
+    stdin_open: true
+    tty: true
+    volumes:
+      - { type: volume, source: deploy, target: /deploy }
+    network_mode: none
+
+  attacker: # `docker compose --profile attacker run --rm attacker` — IAM key theft demo (§15)
+    image: reclaim:v2
+    profiles: ["attacker"]
+    entrypoint: ["/usr/local/bin/reclaim", "fault", "mint-and-pay", "--key", "/stolen/signer.key", "--ledger", "https://ledger-service:9400",
+                 "--cert-dir", "/run/secrets/svc", "--ca", "/public/ca.crt"]
+    networks: [business]
+    volumes:
+      - { type: volume, source: deploy, target: /stolen, read_only: true, volume: { subpath: secrets/normal-iam, nocopy: true } }
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/payment-api, nocopy: true } }
+      - *public
+
+  normal-iam:
+    <<: *svc
+    container_name: reclaim-normal-iam
+    environment: { <<: *env, PHOENIX_MODE: normal-iam, RECLAIM_SERVICE: normal-iam, RECLAIM_LISTEN: "0.0.0.0:9600", NORMAL_IAM_KID: normal-iam-1 }
+    networks: [business]
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/normal-iam, nocopy: true } }
+      - *public
+      - { type: volume, source: state-normal-iam, target: /state }
+    healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "https://localhost:9600"], interval: 10s, timeout: 5s, retries: 5 }
+
+  peer-1:
+    <<: *peer
+    container_name: reclaim-peer-1
+    environment: { <<: *env, PHOENIX_MODE: peer, RECLAIM_SERVICE: peer-1, RECLAIM_LISTEN: "0.0.0.0:9200", MESH_LISTEN: /ip4/0.0.0.0/tcp/4001,
+      MESH_BOOTSTRAP: "peer-1=/dns4/peer-1/tcp/4001,peer-2=/dns4/peer-2/tcp/4001,peer-3=/dns4/peer-3/tcp/4001,peer-4=/dns4/peer-4/tcp/4001,peer-5=/dns4/peer-5/tcp/4001" }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/peer-1, nocopy: true } }
+      - *public
+      - { type: volume, source: state-peer-1, target: /state }
+  peer-2:
+    <<: *peer
+    container_name: reclaim-peer-2
+    environment: { <<: *env, PHOENIX_MODE: peer, RECLAIM_SERVICE: peer-2, RECLAIM_LISTEN: "0.0.0.0:9200", MESH_LISTEN: /ip4/0.0.0.0/tcp/4001,
+      MESH_BOOTSTRAP: "peer-1=/dns4/peer-1/tcp/4001,peer-2=/dns4/peer-2/tcp/4001,peer-3=/dns4/peer-3/tcp/4001,peer-4=/dns4/peer-4/tcp/4001,peer-5=/dns4/peer-5/tcp/4001" }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/peer-2, nocopy: true } }
+      - *public
+      - { type: volume, source: state-peer-2, target: /state }
+  peer-3:
+    <<: *peer
+    container_name: reclaim-peer-3
+    environment: { <<: *env, PHOENIX_MODE: peer, RECLAIM_SERVICE: peer-3, RECLAIM_LISTEN: "0.0.0.0:9200", MESH_LISTEN: /ip4/0.0.0.0/tcp/4001,
+      MESH_BOOTSTRAP: "peer-1=/dns4/peer-1/tcp/4001,peer-2=/dns4/peer-2/tcp/4001,peer-3=/dns4/peer-3/tcp/4001,peer-4=/dns4/peer-4/tcp/4001,peer-5=/dns4/peer-5/tcp/4001" }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/peer-3, nocopy: true } }
+      - *public
+      - { type: volume, source: state-peer-3, target: /state }
+  peer-4:
+    <<: *peer
+    container_name: reclaim-peer-4
+    environment: { <<: *env, PHOENIX_MODE: peer, RECLAIM_SERVICE: peer-4, RECLAIM_LISTEN: "0.0.0.0:9200", MESH_LISTEN: /ip4/0.0.0.0/tcp/4001,
+      MESH_BOOTSTRAP: "peer-1=/dns4/peer-1/tcp/4001,peer-2=/dns4/peer-2/tcp/4001,peer-3=/dns4/peer-3/tcp/4001,peer-4=/dns4/peer-4/tcp/4001,peer-5=/dns4/peer-5/tcp/4001" }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/peer-4, nocopy: true } }
+      - *public
+      - { type: volume, source: state-peer-4, target: /state }
+  peer-5:
+    <<: *peer
+    container_name: reclaim-peer-5
+    environment: { <<: *env, PHOENIX_MODE: peer, RECLAIM_SERVICE: peer-5, RECLAIM_LISTEN: "0.0.0.0:9200", MESH_LISTEN: /ip4/0.0.0.0/tcp/4001,
+      MESH_BOOTSTRAP: "peer-1=/dns4/peer-1/tcp/4001,peer-2=/dns4/peer-2/tcp/4001,peer-3=/dns4/peer-3/tcp/4001,peer-4=/dns4/peer-4/tcp/4001,peer-5=/dns4/peer-5/tcp/4001" }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/peer-5, nocopy: true } }
+      - *public
+      - { type: volume, source: state-peer-5, target: /state }
+
+  postgres:
+    image: postgres:16-bookworm
+    container_name: reclaim-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ledger
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ${LEDGER_DB_PASSWORD:?set LEDGER_DB_PASSWORD in .env (see .env.example)}
+    command: ["postgres", "-c", "synchronous_commit=on", "-c", "fsync=on"]
+    networks: [business]
+    volumes: [ "pgdata:/var/lib/postgresql/data" ]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U ledger"], interval: 5s, timeout: 5s, retries: 10 }
+
+  ledger-service:
+    <<: *svc
+    container_name: reclaim-ledger-service
+    environment: { <<: *env, PHOENIX_MODE: ledger, RECLAIM_SERVICE: ledger-service, RECLAIM_LISTEN: "0.0.0.0:9400",
+      LEDGER_DATABASE_URL: "postgres://ledger:${LEDGER_DB_PASSWORD}@postgres:5432/ledger?sslmode=disable" }
+    networks: [mesh, business]
+    depends_on: { postgres: { condition: service_healthy } }
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/ledger-service, nocopy: true } }
+      - *public
+      - { type: volume, source: state-ledger, target: /state }
+    healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "https://localhost:9400"], interval: 10s, timeout: 5s, retries: 5 }
+
+  coordinator:
+    <<: *svc
+    container_name: reclaim-coordinator
+    environment: { <<: *env, PHOENIX_MODE: coordinator, RECLAIM_SERVICE: coordinator, RECLAIM_LISTEN: "0.0.0.0:9100", OLLAMA_URL: "${OLLAMA_URL:-}", OLLAMA_MODEL: "${OLLAMA_MODEL:-llama3.2:1b}" }
+    networks: [mesh, business, edge]
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/coordinator, nocopy: true } }
+      - *public
+      - { type: volume, source: state-coordinator, target: /state }
+    healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "https://localhost:9100"], interval: 10s, timeout: 5s, retries: 5 }
+
+  payment-api:
+    <<: *svc
+    container_name: reclaim-payment-api
+    environment: { <<: *env, PHOENIX_MODE: payment, RECLAIM_SERVICE: payment-api, RECLAIM_LISTEN: "0.0.0.0:9500", RECLAIM_WORKLOAD_CONFIG: /public/payment-config.json }
+    networks: [business, edge]
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/payment-api, nocopy: true } }
+      - *public
+      - { type: volume, source: state-payment, target: /state }
+    healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "https://localhost:9500"], interval: 10s, timeout: 5s, retries: 5 }
+
+  gateway:
+    <<: *svc
+    container_name: reclaim-gateway
+    environment: { <<: *env, PHOENIX_MODE: gateway, RECLAIM_SERVICE: gateway, RECLAIM_LISTEN: "0.0.0.0:8443", RECLAIM_CONSOLE: /app/console,
+      GATEWAY_ORIGIN: "https://127.0.0.1:8443,https://localhost:8443" }
+    networks: [edge]
+    ports: [ "127.0.0.1:8443:8443" ]
+    volumes:
+      - { type: volume, source: deploy, target: /run/secrets/svc, read_only: true, volume: { subpath: secrets/gateway, nocopy: true } }
+      - *public
+      - { type: volume, source: state-gateway, target: /state }
+    healthcheck: { test: ["CMD", "/usr/local/bin/reclaim", "healthcheck", "--console", "https://localhost:8443"], interval: 10s, timeout: 5s, retries: 5 }
+
+  audit-verifier: # `docker compose --profile audit run --rm -v "$PWD/exports:/exports:ro" audit-verifier /exports/export.json`
+    image: reclaim:v2
+    profiles: ["audit"]
+    entrypoint: ["/usr/local/bin/reclaim", "audit", "verify", "--dir", "/verifier",
+                 "--peers", "peer-1=https://peer-1:9200,peer-2=https://peer-2:9200,peer-3=https://peer-3:9200,peer-4=https://peer-4:9200,peer-5=https://peer-5:9200"]
+    networks: [mesh]
+    read_only: true
+    volumes:
+      - { type: volume, source: deploy, target: /verifier/secrets/audit-verifier, read_only: true, volume: { subpath: secrets/audit-verifier, nocopy: true } }
+      - { type: volume, source: deploy, target: /verifier/public, read_only: true, volume: { subpath: public, nocopy: true } }
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: reclaim-prometheus
+    user: "65532:65532"
+    profiles: ["monitoring"]
+    networks: [mesh]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+    volumes:
+      - ./deploy-config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - { type: volume, source: deploy, target: /monitor, read_only: true, volume: { subpath: secrets/monitor, nocopy: true } }
+      - *public
+      - prometheus:/prometheus
+
+networks:
+  mesh: { name: reclaim-mesh }
+  business: { name: reclaim-business }
+  edge: { name: reclaim-edge }
+
+volumes:
+  deploy: { name: reclaim-deploy }
+  pgdata:
+  prometheus:
+  state-normal-iam:
+  state-peer-1:
+  state-peer-2:
+  state-peer-3:
+  state-peer-4:
+  state-peer-5:
+  state-ledger:
+  state-coordinator:
+  state-payment:
+  state-gateway:

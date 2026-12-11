@@ -1,0 +1,63 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.seed
+*.crt.key
+
+# Operator signing-key homes (private keys; never commit)
+.reclaim/
+.reclaim-*/
+**/.reclaim/
+**/.reclaim-*/
+
+# Generated RECLAIM deployments and runtime state
+deploy/
+deploy.*/
+secrets/
+state/
+logs/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.wal
+*.lock
+.docker-public/
+docker-console-ca.crt
+reclaim-public/
+
+# Node / frontend
+node_modules/
+**/node_modules/
+frontend/dist/
+frontend/.vite/
+dist/
+coverage/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Go build outputs
+/bin/
+/bin
+*.exe
+*.test
+*.out
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary exports and local test evidence
+audit-export*.json
+*.trace
+*.tmp

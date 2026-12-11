@@ -1,0 +1,15 @@
+# Monitoring only (§21.1): metrics are never an input to any decision.
+# Scrapes over mTLS with the dedicated "monitor" identity.
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: reclaim
+    scheme: https
+    tls_config:
+      ca_file: /public/ca.crt
+      cert_file: /monitor/tls.crt
+      key_file: /monitor/tls.key
+      insecure_skip_verify: false
+      server_name: localhost
+    static_configs:
+      - targets: ["coordinator:9100", "ledger-service:9400", "peer-1:9200", "peer-2:9200", "peer-3:9200", "peer-4:9200", "peer-5:9200"]

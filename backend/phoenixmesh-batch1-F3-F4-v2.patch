@@ -1,0 +1,1179 @@
+--- a/phoenix/recovery/epoch.go
++++ b/phoenix/recovery/epoch.go
+@@ -6,6 +6,10 @@
+ 	"time"
+ )
+ 
++// RevocationNone is the only revocation state in which an epoch may be
++// authorized, activated, accept votes, or issue credentials.
++const RevocationNone = "NONE"
++
+ var transitions = map[domain.EpochStatus]map[domain.EpochStatus]bool{
+ 	domain.EpochProposed:   {domain.EpochVoting: true, domain.EpochFailed: true},
+ 	domain.EpochVoting:     {domain.EpochAuthorized: true, domain.EpochFailed: true, domain.EpochExpired: true},
+@@ -15,10 +19,29 @@
+ 	domain.EpochRevoking:   {domain.EpochRevoked: true},
+ }
+ 
++// grantsAuthority lists the states in which an epoch holds recovery authority.
++// Entering any of them requires an unexpired, unrevoked epoch.
++var grantsAuthority = map[domain.EpochStatus]bool{
++	domain.EpochAuthorized: true,
++	domain.EpochActive:     true,
++	domain.EpochDegraded:   true,
++}
++
++// Expired reports whether the epoch has reached its expiry instant. The
++// boundary is inclusive: at now == ExpiresAt the epoch is already expired.
++// A zero ExpiresAt counts as expired, so a missing bound fails closed.
++// Usable, Transition and AcceptingVotes all use this single rule.
++func Expired(e *domain.RecoveryEpoch, now time.Time) bool {
++	return !now.Before(e.ExpiresAt)
++}
++
+ func Transition(e *domain.RecoveryEpoch, next domain.EpochStatus, now time.Time) error {
+-	if !e.ExpiresAt.IsZero() && now.After(e.ExpiresAt) && next != domain.EpochExpired && next != domain.EpochRevoking && next != domain.EpochRevoked {
++	if Expired(e, now) && next != domain.EpochExpired && next != domain.EpochRevoking && next != domain.EpochRevoked {
+ 		return errors.New("epoch expired")
+ 	}
++	if grantsAuthority[next] && e.RevocationState != RevocationNone {
++		return errors.New("epoch revoked: " + e.RevocationState)
++	}
+ 	if !transitions[e.Status][next] {
+ 		return errors.New("illegal epoch transition: " + string(e.Status) + " -> " + string(next))
+ 	}
+@@ -27,5 +50,21 @@
+ }
+ 
+ func Usable(e *domain.RecoveryEpoch, now time.Time) bool {
+-	return (e.Status == domain.EpochActive || e.Status == domain.EpochDegraded) && now.Before(e.ExpiresAt) && e.RevocationState == "NONE"
++	return (e.Status == domain.EpochActive || e.Status == domain.EpochDegraded) && !Expired(e, now) && e.RevocationState == RevocationNone
++}
++
++// AcceptingVotes reports why an epoch cannot accept a recovery vote, or nil
++// when it can. Status alone is not sufficient: a burned epoch may still read
++// VOTING because VOTING -> REVOKING is not a legal transition.
++func AcceptingVotes(e *domain.RecoveryEpoch, now time.Time) error {
++	if e.Status != domain.EpochVoting {
++		return errors.New("epoch not accepting votes")
++	}
++	if Expired(e, now) {
++		return errors.New("epoch not accepting votes: epoch expired")
++	}
++	if e.RevocationState != RevocationNone {
++		return errors.New("epoch not accepting votes: revocation state " + e.RevocationState)
++	}
++	return nil
+ }
+--- a/phoenix/recovery/epoch_test.go
++++ b/phoenix/recovery/epoch_test.go
+@@ -25,3 +25,113 @@
+ 		t.Fatal("expired epoch usable")
+ 	}
+ }
++
++// fixedExpiry is a deterministic boundary shared by the expiry tests.
++var fixedExpiry = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
++
++func TestUsableImmediatelyBeforeExpiry(t *testing.T) {
++	e := domain.RecoveryEpoch{Status: domain.EpochActive, ExpiresAt: fixedExpiry, RevocationState: RevocationNone}
++	if !Usable(&e, fixedExpiry.Add(-time.Nanosecond)) {
++		t.Fatal("epoch must be usable one nanosecond before expiry")
++	}
++	e.Status = domain.EpochDegraded
++	if !Usable(&e, fixedExpiry.Add(-time.Nanosecond)) {
++		t.Fatal("degraded epoch must be usable one nanosecond before expiry")
++	}
++}
++
++func TestUnusableExactlyAtExpiry(t *testing.T) {
++	e := domain.RecoveryEpoch{Status: domain.EpochActive, ExpiresAt: fixedExpiry, RevocationState: RevocationNone}
++	if Usable(&e, fixedExpiry) {
++		t.Fatal("epoch usable exactly at expiry")
++	}
++	if !Expired(&e, fixedExpiry) || Expired(&e, fixedExpiry.Add(-time.Nanosecond)) {
++		t.Fatal("expiry boundary must be inclusive at ExpiresAt")
++	}
++}
++
++func TestTransitionRejectedExactlyAtExpiry(t *testing.T) {
++	before := fixedExpiry.Add(-time.Nanosecond)
++	e := domain.RecoveryEpoch{Status: domain.EpochVoting, ExpiresAt: fixedExpiry, RevocationState: RevocationNone}
++	if err := Transition(&e, domain.EpochAuthorized, fixedExpiry); err == nil {
++		t.Fatal("VOTING -> AUTHORIZED accepted exactly at expiry")
++	}
++	if e.Status != domain.EpochVoting {
++		t.Fatalf("refused transition changed status to %s", e.Status)
++	}
++	if err := Transition(&e, domain.EpochAuthorized, before); err != nil {
++		t.Fatalf("transition before expiry refused: %v", err)
++	}
++	if err := Transition(&e, domain.EpochActive, fixedExpiry); err == nil {
++		t.Fatal("AUTHORIZED -> ACTIVE accepted exactly at expiry")
++	}
++	// Terminal and revocation transitions stay available after expiry.
++	if err := Transition(&e, domain.EpochExpired, fixedExpiry); err != nil {
++		t.Fatalf("expiry transition refused at expiry: %v", err)
++	}
++	r := domain.RecoveryEpoch{Status: domain.EpochActive, ExpiresAt: fixedExpiry, RevocationState: RevocationNone}
++	if err := Transition(&r, domain.EpochRevoking, fixedExpiry); err != nil {
++		t.Fatalf("revocation refused at expiry: %v", err)
++	}
++}
++
++func TestZeroExpiryFailsClosed(t *testing.T) {
++	e := domain.RecoveryEpoch{Status: domain.EpochVoting, RevocationState: RevocationNone}
++	if err := Transition(&e, domain.EpochAuthorized, fixedExpiry); err == nil {
++		t.Fatal("epoch without an expiry bound was authorized")
++	}
++	if AcceptingVotes(&e, fixedExpiry) == nil {
++		t.Fatal("epoch without an expiry bound accepted votes")
++	}
++}
++
++func TestRevokedEpochCannotGainAuthority(t *testing.T) {
++	now := fixedExpiry.Add(-time.Minute)
++	for _, tc := range []struct {
++		from, to domain.EpochStatus
++	}{
++		{domain.EpochVoting, domain.EpochAuthorized},
++		{domain.EpochAuthorized, domain.EpochActive},
++		{domain.EpochDegraded, domain.EpochActive},
++		{domain.EpochActive, domain.EpochDegraded},
++	} {
++		for _, state := range []string{"BURNED", "SIGNER_QUARANTINED", ""} {
++			e := domain.RecoveryEpoch{Status: tc.from, ExpiresAt: fixedExpiry, RevocationState: state}
++			if err := Transition(&e, tc.to, now); err == nil {
++				t.Fatalf("%s -> %s accepted with revocation state %q", tc.from, tc.to, state)
++			}
++			if e.Status != tc.from {
++				t.Fatalf("refused transition changed status to %s", e.Status)
++			}
++		}
++	}
++	e := domain.RecoveryEpoch{Status: domain.EpochActive, ExpiresAt: fixedExpiry, RevocationState: "BURNED"}
++	if Usable(&e, now) {
++		t.Fatal("burned epoch usable")
++	}
++	// A burned epoch can still be moved toward REVOKED.
++	if err := Transition(&e, domain.EpochRevoking, now); err != nil {
++		t.Fatalf("burned epoch could not be revoked: %v", err)
++	}
++}
++
++func TestAcceptingVotes(t *testing.T) {
++	now := fixedExpiry.Add(-time.Second)
++	e := domain.RecoveryEpoch{Status: domain.EpochVoting, ExpiresAt: fixedExpiry, RevocationState: RevocationNone}
++	if err := AcceptingVotes(&e, now); err != nil {
++		t.Fatalf("open voting epoch refused: %v", err)
++	}
++	if AcceptingVotes(&e, fixedExpiry) == nil {
++		t.Fatal("votes accepted exactly at expiry")
++	}
++	burned := e
++	burned.RevocationState = "BURNED"
++	if AcceptingVotes(&burned, now) == nil {
++		t.Fatal("burned epoch still reading VOTING accepted votes")
++	}
++	active := e
++	active.Status = domain.EpochActive
++	if AcceptingVotes(&active, now) == nil {
++		t.Fatal("non-voting epoch accepted votes")
++	}
++}
+--- a/phoenix/coordinator/server.go
++++ b/phoenix/coordinator/server.go
+@@ -63,6 +63,10 @@
+ 	trust             map[string]TrustEvidence
+ 	automation        Automation
+ 	analyst           AnalystReport
++	// now is the clock for epoch lifecycle decisions (expiry, transitions,
++	// credential lifetimes). It is time.Now outside tests. Peer liveness and
++	// message replay windows deliberately keep using the wall clock.
++	now func() time.Time
+ }
+ 
+ func New(cfg Config) *State {
+@@ -88,6 +92,7 @@
+ 	h, _ := capsule.Hash(c)
+ 	c.Hash = h
+ 	s := &State{cfg: cfg, peers: peers, memberKeys: keys, guard: protocol.NewReplayGuard(45 * time.Second), voteGuard: protocol.NewReplayGuard(45 * time.Second), capsule: c, iamStatus: "HEALTHY", applicationStatus: "ONLINE", securityLevel: "SECURE", currentStep: 1, chain: audit.New(priv), auditPublic: pub, client: &http.Client{Timeout: 3 * time.Second}, subs: map[chan domain.AuditEvent]struct{}{}}
++	s.now = time.Now
+ 	s.trust = map[string]TrustEvidence{}
+ 	s.automation = Automation{Enabled: cfg.AutoRecovery, Selected: []string{}}
+ 	s.analyst = AnalystReport{Status: "DISABLED", Model: cfg.OllamaModel, Assessments: []Assessment{}}
+@@ -127,22 +132,36 @@
+ 			s.peers[id] = p
+ 		}
+ 	}
++	now := s.now()
++	// Expiry is applied before the degrade/restore toggles so an expired epoch
++	// is never offered an ACTIVE<->DEGRADED transition that must fail.
++	if s.epoch != nil && recovery.Expired(s.epoch, now) && s.epoch.Status != domain.EpochRevoked && s.epoch.Status != domain.EpochExpired {
++		s.epoch.Status = domain.EpochExpired
++		s.issuerPrivate = nil
++	}
+ 	active := s.activePeersLocked()
+ 	if active < s.cfg.Threshold {
+ 		s.securityLevel = "SAFE_MODE"
+ 		if s.epoch != nil && s.epoch.Status == domain.EpochActive {
+-			_ = recovery.Transition(s.epoch, domain.EpochDegraded, time.Now())
++			s.transitionLocked(domain.EpochDegraded, now)
+ 		}
+ 	} else if s.securityLevel == "SAFE_MODE" {
+ 		s.securityLevel = "SECURE"
+ 		if s.epoch != nil && s.epoch.Status == domain.EpochDegraded {
+-			_ = recovery.Transition(s.epoch, domain.EpochActive, time.Now())
++			s.transitionLocked(domain.EpochActive, now)
+ 		}
+ 	}
+-	if s.epoch != nil && time.Now().After(s.epoch.ExpiresAt) && s.epoch.Status != domain.EpochRevoked && s.epoch.Status != domain.EpochExpired {
+-		s.epoch.Status = domain.EpochExpired
+-		s.issuerPrivate = nil
++}
++
++// transitionLocked applies a state transition to the current epoch and
++// records any refusal in the audit chain instead of discarding it.
++func (s *State) transitionLocked(next domain.EpochStatus, now time.Time) bool {
++	from := s.epoch.Status
++	if err := recovery.Transition(s.epoch, next, now); err != nil {
++		s.append("EPOCH_TRANSITION_FAILED", "coordinator", map[string]any{"from": string(from), "to": string(next), "reason": err.Error()})
++		return false
+ 	}
++	return true
+ }
+ 
+ func (s *State) Handler() http.Handler {
+@@ -446,16 +465,18 @@
+ 	if s.activePeersLocked() < s.cfg.Threshold {
+ 		return errors.New("SAFE MODE: trusted quorum unavailable")
+ 	}
+-	if s.epoch != nil && recovery.Usable(s.epoch, time.Now()) {
++	now := s.now().UTC()
++	if s.epoch != nil && recovery.Usable(s.epoch, now) {
+ 		return errors.New("active epoch already exists")
+ 	}
+ 	pub, priv, err := phoenixcrypto.NewKey()
+ 	if err != nil {
+ 		return err
+ 	}
+-	now := time.Now().UTC()
+ 	e := &domain.RecoveryEpoch{EpochID: "PHX-" + strings.ToUpper(phoenixcrypto.Nonce()[:8]), IncidentID: "INC-" + strings.ToUpper(phoenixcrypto.Nonce()[:8]), CreatedAt: now, ExpiresAt: now.Add(s.cfg.EpochTTL), Status: domain.EpochProposed, Reason: "Primary IAM unavailable or untrusted", Initiator: "demo-operator", Threshold: s.cfg.Threshold, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: int64(s.cfg.CredentialTTL.Seconds()), CapsuleVersion: s.capsule.Version, TrustSnapshotHash: s.capsule.Hash, EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub), AuthorizationSignatures: map[string]string{}, RevocationState: "NONE"}
+-	_ = recovery.Transition(e, domain.EpochVoting, now)
++	if err := recovery.Transition(e, domain.EpochVoting, now); err != nil {
++		return fmt.Errorf("cannot open epoch for voting: %w", err)
++	}
+ 	authorization := domain.EpochAuthorization{EpochID: e.EpochID, IncidentID: e.IncidentID, CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, Threshold: e.Threshold, AuthorizedWorkloads: e.AuthorizedWorkloads, AuthorizedResources: e.AuthorizedResources, MaximumCredentialTTL: e.MaximumCredentialTTL, TrustSnapshotHash: e.TrustSnapshotHash, EphemeralIssuerPublicKey: e.EphemeralIssuerPublicKey}
+ 	canonical, _ := json.Marshal(authorization)
+ 	s.epoch = e
+@@ -489,9 +510,12 @@
+ 	authorization := s.authorization
+ 	p := s.peers[id]
+ 	url, known := s.cfg.PeerURLs[id]
++	now := s.now()
+ 	s.mu.RUnlock()
+-	if e.Status != domain.EpochVoting {
+-		return 409, errors.New("epoch not accepting votes")
++	// Refuse before contacting the peer: an expired or burned epoch must not
++	// even solicit signatures, whatever its status field says.
++	if err := recovery.AcceptingVotes(e, now); err != nil {
++		return 409, err
+ 	}
+ 	if !known {
+ 		return 403, errors.New("unknown peer cannot vote")
+@@ -527,8 +551,19 @@
+ 	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	if s.epoch == nil || s.epoch.EpochID != e.EpochID || s.epoch.Status != domain.EpochVoting || s.peers[id].Status != domain.PeerVerified || time.Since(s.peers[id].LastHeartbeat) >= 8*time.Second {
+-		return 409, errors.New("epoch or peer eligibility changed during vote")
++	// The peer round trip ran without the lock, so everything that made the
++	// vote admissible is re-checked against current state and a fresh clock
++	// reading before the vote is committed.
++	now = s.now()
++	if s.epoch == nil || s.epoch.EpochID != e.EpochID || s.authorizationHash != h {
++		return 409, errors.New("epoch changed during vote")
++	}
++	if err = recovery.AcceptingVotes(s.epoch, now); err != nil {
++		s.append("RECOVERY_VOTE_REJECTED", id, map[string]any{"reason": err.Error()})
++		return 409, err
++	}
++	if s.peers[id].Status != domain.PeerVerified || time.Since(s.peers[id].LastHeartbeat) >= 8*time.Second {
++		return 409, errors.New("peer eligibility changed during vote")
+ 	}
+ 	if err = s.collector.Add(v, h); err != nil {
+ 		s.append("RECOVERY_VOTE_REJECTED", id, map[string]any{"reason": err.Error()})
+@@ -540,14 +575,34 @@
+ 	s.currentStep = 5 + count
+ 	s.append("RECOVERY_VOTE_ACCEPTED", id, map[string]any{"votes": count, "threshold": s.cfg.Threshold})
+ 	if s.collector.Authorized() {
+-		_ = recovery.Transition(s.epoch, domain.EpochAuthorized, time.Now())
+-		_ = recovery.Transition(s.epoch, domain.EpochActive, time.Now())
+-		s.currentStep = 9
+-		s.append("EPOCH_AUTHORIZED", "quorum", map[string]any{"votes": count, "ephemeral_issuer": s.epoch.EphemeralIssuerPublicKey})
++		if err = s.activateEpochLocked(count, now); err != nil {
++			return 409, fmt.Errorf("vote recorded but epoch activation failed: %w", err)
++		}
+ 	}
+ 	return 200, nil
+ }
+ 
++// activateEpochLocked moves a VOTING epoch to ACTIVE through AUTHORIZED. Both
++// transitions are applied to a copy and committed only if both succeed, so a
++// refusal leaves the epoch untouched. EPOCH_AUTHORIZED and the completed
++// recovery step are recorded only after a successful commit.
++func (s *State) activateEpochLocked(votes int, now time.Time) error {
++	if s.epoch == nil {
++		return errors.New("no epoch")
++	}
++	next := *s.epoch
++	for _, status := range []domain.EpochStatus{domain.EpochAuthorized, domain.EpochActive} {
++		if err := recovery.Transition(&next, status, now); err != nil {
++			s.append("EPOCH_ACTIVATION_FAILED", "quorum", map[string]any{"votes": votes, "stage": string(status), "status": string(s.epoch.Status), "reason": err.Error()})
++			return err
++		}
++	}
++	s.epoch.Status = next.Status
++	s.currentStep = 9
++	s.append("EPOCH_AUTHORIZED", "quorum", map[string]any{"votes": votes, "ephemeral_issuer": s.epoch.EphemeralIssuerPublicKey})
++	return nil
++}
++
+ func (s *State) validateVoteEnvelope(msg domain.SignedMessage, e *domain.RecoveryEpoch, expectedHash string) (quorum.Vote, error) {
+ 	pub, ok := s.memberKeys[msg.SenderPeerID]
+ 	if !ok {
+@@ -592,7 +647,7 @@
+ 		httpx.Error(w, 403, errors.New("SAFE MODE blocks new privileged credentials"))
+ 		return
+ 	}
+-	if s.epoch == nil || !recovery.Usable(s.epoch, time.Now()) || s.issuerPrivate == nil {
++	if s.epoch == nil || !recovery.Usable(s.epoch, s.now()) || s.issuerPrivate == nil {
+ 		httpx.Error(w, 403, errors.New("no usable recovery epoch"))
+ 		return
+ 	}
+@@ -634,7 +689,13 @@
+ 			return
+ 		}
+ 	}
+-	now := time.Now()
++	now := s.now()
++	// Re-check with the signing-time clock: the policy call above may have
++	// taken long enough for the epoch to reach its expiry instant.
++	if !recovery.Usable(s.epoch, now) || s.issuerPrivate == nil {
++		httpx.Error(w, 403, errors.New("no usable recovery epoch"))
++		return
++	}
+ 	ttl := s.cfg.CredentialTTL
+ 	if maximum := time.Duration(s.capsule.MaximumEmergencyTTL) * time.Second; ttl > maximum {
+ 		ttl = maximum
+@@ -642,7 +703,7 @@
+ 	if maximum := time.Duration(s.authorization.MaximumCredentialTTL) * time.Second; ttl > maximum {
+ 		ttl = maximum
+ 	}
+-	if until := time.Until(s.epoch.ExpiresAt); ttl > until {
++	if until := s.epoch.ExpiresAt.Sub(now); ttl > until {
+ 		ttl = until
+ 	}
+ 	if ttl < time.Second {
+@@ -791,15 +852,21 @@
+ 			httpx.Error(w, 409, errors.New("no epoch"))
+ 			return
+ 		}
+-		if s.epoch.Status == domain.EpochActive || s.epoch.Status == domain.EpochDegraded || s.epoch.Status == domain.EpochAuthorized {
+-			_ = recovery.Transition(s.epoch, domain.EpochRevoking, time.Now())
+-			_ = recovery.Transition(s.epoch, domain.EpochRevoked, time.Now())
++		previous := s.epoch.Status
++		if previous == domain.EpochActive || previous == domain.EpochDegraded || previous == domain.EpochAuthorized {
++			now := s.now()
++			if s.transitionLocked(domain.EpochRevoking, now) {
++				s.transitionLocked(domain.EpochRevoked, now)
++			}
+ 		}
++		// Revocation and key destruction are unconditional, even when the
++		// status cannot move (a VOTING epoch has no legal path to REVOKING).
++		// RevocationState then blocks further votes, activation and issuance.
+ 		s.epoch.RevocationState = "BURNED"
+ 		s.issuerPrivate = nil
+ 		s.currentStep = 14
+ 		s.applicationStatus = "DEGRADED"
+-		s.append("EPOCH_BURNED", "demo-operator", map[string]any{"issuer_private_key": "destroyed"})
++		s.append("EPOCH_BURNED", "demo-operator", map[string]any{"issuer_private_key": "destroyed", "previous_status": string(previous), "status": string(s.epoch.Status)})
+ 		s.mu.Unlock()
+ 	case "reset":
+ 		for _, url := range []string{s.cfg.IAMURL + "/admin/restore", s.cfg.PaymentURL + "/admin/reset"} {
+@@ -817,20 +884,39 @@
+ 		s.mu.Lock()
+ 		s.epoch = nil
+ 		s.collector = nil
++		s.authorization = domain.EpochAuthorization{}
+ 		s.authorizationHash = ""
+ 		s.issuerPrivate = nil
+ 		s.iamStatus = "HEALTHY"
+ 		s.applicationStatus = "ONLINE"
+ 		s.securityLevel = "SECURE"
+ 		s.currentStep = 1
++		// This explicit demo reset is the only path that clears quarantine or
++		// revocation. Each cleared peer is recorded before its status changes.
++		cleared := []string{}
++		for id, p := range s.peers {
++			if p.Status == domain.PeerQuarantined || p.Status == domain.PeerRevoked {
++				cleared = append(cleared, id)
++			}
++		}
++		sort.Strings(cleared)
++		for _, id := range cleared {
++			s.append("PEER_QUARANTINE_CLEARED", "demo-operator", map[string]any{"peer_id": id, "previous_status": string(s.peers[id].Status), "reason": "explicit demo reset"})
++		}
+ 		for id, p := range s.peers {
+ 			p.Status = domain.PeerOffline
+ 			p.LastHeartbeat = time.Time{}
+ 			s.peers[id] = p
+ 		}
+ 		s.trust = map[string]TrustEvidence{}
++		// Signer selection is re-derived from fresh evidence; do not carry a
++		// selection made before the reset. The operator's autopilot setting stays.
++		s.automation.Selected = []string{}
++		s.automation.Switches = 0
++		s.automation.LastSwitch = time.Time{}
++		s.automation.Reason = ""
+ 		s.refreshLocked()
+-		s.append("DEMO_RESET", "demo-operator", map[string]any{"state": "healthy"})
++		s.append("DEMO_RESET", "demo-operator", map[string]any{"state": "healthy", "quarantine_cleared": cleared})
+ 		s.mu.Unlock()
+ 	default:
+ 		httpx.Error(w, 404, errors.New("unknown adversarial action"))
+@@ -849,14 +935,17 @@
+ 	}
+ 	s.mu.Lock()
+ 	p := s.peers[id]
+-	if online {
+-		// Only a fresh, signed heartbeat can restore verified status.
+-		p.Status = domain.PeerOffline
++	payload := map[string]any{"fault_injection": "local network and signing partition"}
++	if p.Status == domain.PeerQuarantined || p.Status == domain.PeerRevoked {
++		// Reachability toggles never lift quarantine or revocation; only the
++		// explicit demo reset may do that.
++		payload["trust_status_preserved"] = string(p.Status)
+ 	} else {
++		// Only a fresh, signed identity proof can restore verified status.
+ 		p.Status = domain.PeerOffline
+ 	}
+ 	s.peers[id] = p
+-	s.append(map[bool]string{true: "PEER_RESTORED", false: "PEER_OFFLINE"}[online], id, map[string]any{"fault_injection": "local network and signing partition"})
++	s.append(map[bool]string{true: "PEER_RESTORED", false: "PEER_OFFLINE"}[online], id, payload)
+ 	s.mu.Unlock()
+ 	return nil
+ }
+--- /dev/null
++++ b/phoenix/coordinator/epoch_lifecycle_test.go
+@@ -0,0 +1,376 @@
++package coordinator
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/peer"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/protocol"
++)
++
++// testClock is a manually advanced clock for epoch lifecycle decisions.
++type testClock struct {
++	mu sync.Mutex
++	t  time.Time
++}
++
++func (c *testClock) Now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
++func (c *testClock) Set(t time.Time) { c.mu.Lock(); c.t = t; c.mu.Unlock() }
++
++// hookedPeer wraps a real peer handler. After the peer has signed a vote, and
++// before the response reaches the coordinator, it runs afterSign. This models
++// events that happen while the vote is in flight without sleeping.
++type hookedPeer struct {
++	mu        sync.Mutex
++	afterSign func()
++	signs     int
++}
++
++func (h *hookedPeer) setAfterSign(f func()) { h.mu.Lock(); h.afterSign = f; h.mu.Unlock() }
++func (h *hookedPeer) signCount() int        { h.mu.Lock(); defer h.mu.Unlock(); return h.signs }
++
++func (h *hookedPeer) wrap(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/internal/sign-vote" {
++			next.ServeHTTP(w, r)
++			return
++		}
++		rec := httptest.NewRecorder()
++		next.ServeHTTP(rec, r)
++		h.mu.Lock()
++		h.signs++
++		hook := h.afterSign
++		h.mu.Unlock()
++		if hook != nil {
++			hook()
++		}
++		for k, v := range rec.Header() {
++			w.Header()[k] = v
++		}
++		w.WriteHeader(rec.Code)
++		_, _ = w.Write(rec.Body.Bytes())
++	})
++}
++
++type voteFixture struct {
++	s     *State
++	coord *httptest.Server
++	clock *testClock
++	peers map[string]*hookedPeer
++}
++
++// newVoteFixture starts five real peer handlers and a coordinator with an
++// injected clock, makes every peer verified with a signed heartbeat, and
++// declares an epoch that is VOTING with zero votes.
++func newVoteFixture(t *testing.T) *voteFixture {
++	t.Helper()
++	// The clock starts at wall time so peer-side freshness checks, which use
++	// the wall clock, agree with the epoch the coordinator declares.
++	f := &voteFixture{clock: &testClock{t: time.Now()}, peers: map[string]*hookedPeer{}}
++	urls := map[string]string{}
++	for id, seed := range testSeeds {
++		hp := &hookedPeer{}
++		ts := httptest.NewServer(hp.wrap(peer.New(id, "http://unused", seed).Handler()))
++		t.Cleanup(ts.Close)
++		f.peers[id] = hp
++		urls[id] = ts.URL
++	}
++	f.s = New(Config{PeerURLs: urls, Threshold: 3, EpochTTL: time.Minute, CredentialTTL: 30 * time.Second, IAMURL: "http://unused", PaymentURL: "http://unused"})
++	f.s.now = f.clock.Now
++	f.coord = httptest.NewServer(f.s.Handler())
++	t.Cleanup(f.coord.Close)
++	for id, seed := range testSeeds {
++		priv, _ := phoenixcrypto.PrivateFromSeed(seed)
++		m, _ := protocol.New("PEER_HEARTBEAT", id, "", "", 1, map[string]string{"integrity": "OK"}, priv, time.Now())
++		if status, body := postJSON(t, f.coord.URL+"/internal/peer-message", m); status != 200 {
++			t.Fatalf("heartbeat %s: %d %s", id, status, body)
++		}
++	}
++	f.s.mu.Lock()
++	f.s.capsule.Status = "KNOWN_GOOD"
++	f.s.mu.Unlock()
++	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
++		t.Fatalf("declare: %d %s", status, body)
++	}
++	return f
++}
++
++func (f *voteFixture) vote(t *testing.T, id string) (int, []byte) {
++	t.Helper()
++	return postJSON(t, f.coord.URL+"/api/recovery/vote/"+id, nil)
++}
++
++func (f *voteFixture) mustVote(t *testing.T, ids ...string) {
++	t.Helper()
++	for _, id := range ids {
++		if status, body := f.vote(t, id); status != 200 {
++			t.Fatalf("vote %s: %d %s", id, status, body)
++		}
++	}
++}
++
++func (f *voteFixture) epoch() domain.RecoveryEpoch {
++	f.s.mu.RLock()
++	defer f.s.mu.RUnlock()
++	return *f.s.epoch
++}
++
++func (f *voteFixture) votes() int {
++	f.s.mu.RLock()
++	defer f.s.mu.RUnlock()
++	return f.s.collector.Count()
++}
++
++func (f *voteFixture) step() int {
++	f.s.mu.RLock()
++	defer f.s.mu.RUnlock()
++	return f.s.currentStep
++}
++
++func (f *voteFixture) events(kind string) []domain.AuditEvent {
++	out := []domain.AuditEvent{}
++	for _, e := range f.s.chain.Events() {
++		if e.EventType == kind {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++var validCredentialRequest = map[string]any{"workload_id": "payment-api", "image_digest": "sha256:demo-payment-v1", "config_hash": "sha256:payment-config-v1", "audience": "ledger-service", "permissions": []string{"ledger:write"}}
++
++func (f *voteFixture) credentialStatus(t *testing.T) int {
++	t.Helper()
++	status, _ := postJSON(t, f.coord.URL+"/api/credentials", validCredentialRequest)
++	return status
++}
++
++// assertNotActivated checks that an epoch neither became usable nor recorded
++// a completed authorization.
++func (f *voteFixture) assertNotActivated(t *testing.T, wantVotes int) {
++	t.Helper()
++	e := f.epoch()
++	if e.Status == domain.EpochAuthorized || e.Status == domain.EpochActive || e.Status == domain.EpochDegraded {
++		t.Fatalf("epoch reached %s", e.Status)
++	}
++	if n := f.votes(); n != wantVotes {
++		t.Fatalf("collector holds %d votes, want %d", n, wantVotes)
++	}
++	if n := len(e.AuthorizationSignatures); n != wantVotes {
++		t.Fatalf("epoch carries %d authorization signatures, want %d", n, wantVotes)
++	}
++	if n := len(f.events("EPOCH_AUTHORIZED")); n != 0 {
++		t.Fatalf("EPOCH_AUTHORIZED recorded %d times", n)
++	}
++	if f.step() == 9 {
++		t.Fatal("recovery step advanced to completion")
++	}
++}
++
++// Control: a quorum completed one nanosecond before expiry still activates.
++func TestVoteImmediatelyBeforeExpiryActivates(t *testing.T) {
++	f := newVoteFixture(t)
++	f.mustVote(t, "peer-1", "peer-2")
++	f.clock.Set(f.epoch().ExpiresAt.Add(-time.Nanosecond))
++	f.mustVote(t, "peer-3")
++	if e := f.epoch(); e.Status != domain.EpochActive {
++		t.Fatalf("status %s, want ACTIVE", e.Status)
++	}
++	if n := len(f.events("EPOCH_AUTHORIZED")); n != 1 {
++		t.Fatalf("EPOCH_AUTHORIZED recorded %d times, want 1", n)
++	}
++}
++
++// Regression 4: the third signature was produced before expiry but arrives
++// at the expiry instant. It must not be committed and must not activate.
++func TestLateVoteRejectedAfterExpiry(t *testing.T) {
++	f := newVoteFixture(t)
++	f.mustVote(t, "peer-1", "peer-2")
++	expiresAt := f.epoch().ExpiresAt
++	f.peers["peer-3"].setAfterSign(func() { f.clock.Set(expiresAt) })
++	if status, body := f.vote(t, "peer-3"); status != http.StatusConflict {
++		t.Fatalf("late vote status %d %s, want 409", status, body)
++	}
++	if f.peers["peer-3"].signCount() != 1 {
++		t.Fatal("test did not exercise the in-flight path")
++	}
++	f.assertNotActivated(t, 2)
++	if len(f.events("RECOVERY_VOTE_REJECTED")) == 0 {
++		t.Fatal("late vote rejection was not audited")
++	}
++	// Once expired, the coordinator must not even ask another peer to sign.
++	if status, _ := f.vote(t, "peer-4"); status != http.StatusConflict {
++		t.Fatalf("vote on expired epoch status %d, want 409", status)
++	}
++	if n := f.peers["peer-4"].signCount(); n != 0 {
++		t.Fatalf("expired epoch solicited %d signatures", n)
++	}
++	f.assertNotActivated(t, 2)
++	if status := f.credentialStatus(t); status != http.StatusForbidden {
++		t.Fatalf("credential status %d, want 403", status)
++	}
++	if e := f.epoch(); e.Status != domain.EpochExpired {
++		t.Fatalf("status %s after refresh, want EXPIRED", e.Status)
++	}
++}
++
++// Regression 5: a burn during VOTING leaves the status field at VOTING (there
++// is no legal VOTING -> REVOKING transition), so revocation state must block
++// later votes, whether they start after the burn or are already in flight.
++func TestBurnDuringVotingCannotActivate(t *testing.T) {
++	// burn may run inside a peer handler goroutine, so it must not call t.Fatal.
++	burn := func(f *voteFixture) int {
++		resp, err := http.Post(f.coord.URL+"/api/actions/burn-epoch", "application/json", nil)
++		if err != nil {
++			return 0
++		}
++		resp.Body.Close()
++		return resp.StatusCode
++	}
++	t.Run("burn before vote", func(t *testing.T) {
++		f := newVoteFixture(t)
++		f.mustVote(t, "peer-1", "peer-2")
++		if status := burn(f); status != 200 {
++			t.Fatalf("burn status %d", status)
++		}
++		for _, id := range []string{"peer-3", "peer-4", "peer-5"} {
++			if status, body := f.vote(t, id); status != http.StatusConflict {
++				t.Fatalf("vote %s after burn: %d %s, want 409", id, status, body)
++			}
++			if n := f.peers[id].signCount(); n != 0 {
++				t.Fatalf("burned epoch solicited a signature from %s", id)
++			}
++		}
++		e := f.epoch()
++		if e.Status != domain.EpochVoting || e.RevocationState != "BURNED" {
++			t.Fatalf("status %s revocation %s", e.Status, e.RevocationState)
++		}
++		f.assertNotActivated(t, 2)
++		if status := f.credentialStatus(t); status != http.StatusForbidden {
++			t.Fatalf("credential status %d, want 403", status)
++		}
++	})
++	t.Run("burn while vote in flight", func(t *testing.T) {
++		f := newVoteFixture(t)
++		f.mustVote(t, "peer-1", "peer-2")
++		var burnStatus atomic.Int32
++		f.peers["peer-3"].setAfterSign(func() { burnStatus.Store(int32(burn(f))) })
++		if status, body := f.vote(t, "peer-3"); status != http.StatusConflict {
++			t.Fatalf("in-flight vote after burn: %d %s, want 409", status, body)
++		}
++		if got := burnStatus.Load(); got != 200 {
++			t.Fatalf("burn status %d", got)
++		}
++		f.assertNotActivated(t, 2)
++		if e := f.epoch(); e.RevocationState != "BURNED" {
++			t.Fatalf("revocation state %s", e.RevocationState)
++		}
++		if status := f.credentialStatus(t); status != http.StatusForbidden {
++			t.Fatalf("credential status %d, want 403", status)
++		}
++	})
++}
++
++// Regression 6: when an activation transition is refused, the epoch is left
++// unchanged and neither EPOCH_AUTHORIZED nor the completed step is recorded.
++// activateEpochLocked is exercised directly because collectVote now rejects
++// these states before reaching it; quorum itself is enforced by collectVote.
++func TestFailedActivationDoesNotEmitEpochAuthorized(t *testing.T) {
++	f := newVoteFixture(t)
++	f.mustVote(t, "peer-1", "peer-2")
++	stepBefore := f.step()
++	expiresAt := f.epoch().ExpiresAt
++	for _, tc := range []struct {
++		name       string
++		revocation string
++		now        time.Time
++	}{
++		{"exactly at expiry", "NONE", expiresAt},
++		{"after expiry", "NONE", expiresAt.Add(time.Second)},
++		{"burned", "BURNED", expiresAt.Add(-time.Second)},
++		{"signer quarantined", "SIGNER_QUARANTINED", expiresAt.Add(-time.Second)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f.s.mu.Lock()
++			f.s.epoch.RevocationState = tc.revocation
++			err := f.s.activateEpochLocked(3, tc.now)
++			status, step := f.s.epoch.Status, f.s.currentStep
++			f.s.epoch.RevocationState = "NONE"
++			f.s.mu.Unlock()
++			if err == nil {
++				t.Fatal("activation accepted")
++			}
++			if status != domain.EpochVoting {
++				t.Fatalf("status changed to %s", status)
++			}
++			if step != stepBefore {
++				t.Fatalf("step changed to %d", step)
++			}
++			if n := len(f.events("EPOCH_AUTHORIZED")); n != 0 {
++				t.Fatalf("EPOCH_AUTHORIZED recorded %d times", n)
++			}
++		})
++	}
++	if n := len(f.events("EPOCH_ACTIVATION_FAILED")); n != 4 {
++		t.Fatalf("EPOCH_ACTIVATION_FAILED recorded %d times, want 4", n)
++	}
++}
++
++// Regression 7: once an epoch is burned, revoked by signer quarantine, or at
++// its expiry instant, the coordinator issues no further credentials.
++func TestBurnedRevokedOrExpiredEpochCannotIssueCredentials(t *testing.T) {
++	activate := func(t *testing.T) *voteFixture {
++		f := newVoteFixture(t)
++		f.mustVote(t, "peer-1", "peer-2", "peer-3")
++		if e := f.epoch(); e.Status != domain.EpochActive {
++			t.Fatalf("status %s, want ACTIVE", e.Status)
++		}
++		if status := f.credentialStatus(t); status != 200 {
++			t.Fatalf("control credential status %d", status)
++		}
++		return f
++	}
++	t.Run("burned", func(t *testing.T) {
++		f := activate(t)
++		if status, _ := postJSON(t, f.coord.URL+"/api/actions/burn-epoch", nil); status != 200 {
++			t.Fatal("burn failed")
++		}
++		if e := f.epoch(); e.Status != domain.EpochRevoked || e.RevocationState != "BURNED" {
++			t.Fatalf("status %s revocation %s", e.Status, e.RevocationState)
++		}
++		if n := len(f.events("EPOCH_TRANSITION_FAILED")); n != 0 {
++			t.Fatalf("burn of ACTIVE epoch recorded %d transition failures", n)
++		}
++		if status := f.credentialStatus(t); status != http.StatusForbidden {
++			t.Fatalf("credential status %d, want 403", status)
++		}
++	})
++	t.Run("signer quarantined", func(t *testing.T) {
++		f := activate(t)
++		f.s.mu.Lock()
++		f.s.applyEvidenceLocked(TrustEvidence{PeerID: "peer-1", Verdict: "EQUIVOCATION", Reason: "test"})
++		f.s.mu.Unlock()
++		if e := f.epoch(); e.Status != domain.EpochRevoked {
++			t.Fatalf("status %s, want REVOKED", e.Status)
++		}
++		if status := f.credentialStatus(t); status != http.StatusForbidden {
++			t.Fatalf("credential status %d, want 403", status)
++		}
++	})
++	t.Run("exactly at expiry", func(t *testing.T) {
++		f := activate(t)
++		f.clock.Set(f.epoch().ExpiresAt)
++		if status := f.credentialStatus(t); status != http.StatusForbidden {
++			t.Fatalf("credential status %d, want 403", status)
++		}
++		if e := f.epoch(); e.Status != domain.EpochExpired {
++			t.Fatalf("status %s, want EXPIRED", e.Status)
++		}
++	})
++}
+--- /dev/null
++++ b/phoenix/coordinator/quarantine_test.go
+@@ -0,0 +1,331 @@
++package coordinator
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/phoenixmesh/phoenixmesh/phoenix/audit"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/peer"
++)
++
++func okServer(t *testing.T) *httptest.Server {
++	t.Helper()
++	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
++	t.Cleanup(ts.Close)
++	return ts
++}
++
++func peerStatus(s *State, id string) domain.PeerStatus {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	return s.peers[id].Status
++}
++
++func eventsOf(s *State, kind string) []domain.AuditEvent {
++	out := []domain.AuditEvent{}
++	for _, e := range s.chain.Events() {
++		if e.EventType == kind {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Regression F3: coordinator kill/restore controls and a later successful
++// identity challenge must not lift quarantine; only the explicit demo reset
++// may, and it must audit doing so and leave no stale recovery state behind.
++func TestCoordinatorFaultControlsPreserveQuarantineUntilReset(t *testing.T) {
++	t.Setenv("PHOENIX_LAB", "true")
++	urls := map[string]string{}
++	for id, seed := range testSeeds {
++		ts := httptest.NewServer(peer.New(id, "unused", seed).Handler())
++		t.Cleanup(ts.Close)
++		urls[id] = ts.URL
++	}
++	stub := okServer(t) // normal-iam and payment-api admin endpoints used by reset
++	s := New(Config{PeerURLs: urls, Threshold: 3, RequireChallenges: true, IAMURL: stub.URL, PaymentURL: stub.URL})
++	coord := httptest.NewServer(s.Handler())
++	t.Cleanup(coord.Close)
++	ctx := context.Background()
++	probe := func(id string) TrustEvidence {
++		e := s.probePeer(ctx, id, urls[id])
++		s.mu.Lock()
++		s.applyEvidenceLocked(e)
++		s.mu.Unlock()
++		return e
++	}
++	action := func(name string) {
++		t.Helper()
++		if status, body := postJSON(t, coord.URL+"/api/actions/"+name, nil); status != 200 {
++			t.Fatalf("%s: %d %s", name, status, body)
++		}
++	}
++	for id := range urls {
++		if e := probe(id); e.Verdict != "ELIGIBLE" {
++			t.Fatalf("%s initial verdict %s", id, e.Verdict)
++		}
++	}
++	// An active epoch with an issuer key, so the reset path has state to clear.
++	if status, body := postJSON(t, coord.URL+"/api/recovery/declare", nil); status != 201 {
++		t.Fatalf("declare: %d %s", status, body)
++	}
++	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++		if status, body := postJSON(t, coord.URL+"/api/recovery/vote/"+id, nil); status != 200 {
++			t.Fatalf("vote %s: %d %s", id, status, body)
++		}
++	}
++
++	// 1. Quarantine peer-5 (not an epoch signer, so the epoch stays ACTIVE).
++	if err := post(s.client, urls["peer-5"]+"/lab/equivocate"); err != nil {
++		t.Fatal(err)
++	}
++	if e := probe("peer-5"); e.Verdict != "EQUIVOCATION" || peerStatus(s, "peer-5") != domain.PeerQuarantined {
++		t.Fatalf("peer-5 not quarantined: %+v", e)
++	}
++
++	// 2 and 3. Coordinator kill-peer and restore-peer (both target peer-5).
++	action("kill-peer")
++	if got := peerStatus(s, "peer-5"); got != domain.PeerQuarantined {
++		t.Fatalf("kill-peer changed quarantine to %s", got)
++	}
++	action("restore-peer")
++	if got := peerStatus(s, "peer-5"); got != domain.PeerQuarantined {
++		t.Fatalf("restore-peer changed quarantine to %s", got)
++	}
++	restored := eventsOf(s, "PEER_RESTORED")
++	if len(restored) != 1 || restored[0].Payload["trust_status_preserved"] != string(domain.PeerQuarantined) {
++		t.Fatalf("restore did not record preserved quarantine: %+v", restored)
++	}
++
++	// 4. restore-peer cleared the peer-side fault, so a fresh challenge now
++	// succeeds with a valid signature from the registered key.
++	e := probe("peer-5")
++	if e.Verdict != "ELIGIBLE" || !e.IdentityVerified {
++		t.Fatalf("expected a successful identity challenge, got %+v", e)
++	}
++
++	// 5. Still quarantined, and excluded from signer selection even when it
++	// would otherwise fill the third signer slot.
++	if got := peerStatus(s, "peer-5"); got != domain.PeerQuarantined {
++		t.Fatalf("successful challenge changed quarantine to %s", got)
++	}
++	s.mu.Lock()
++	for _, id := range []string{"peer-2", "peer-3"} {
++		s.applyEvidenceLocked(TrustEvidence{PeerID: id, Verdict: "UNREACHABLE"})
++	}
++	s.refreshLocked()
++	s.selectSignersLocked()
++	selected := append([]string(nil), s.automation.Selected...)
++	s.mu.Unlock()
++	if strings.Join(selected, ",") != "peer-1,peer-4" {
++		t.Fatalf("selected signers %v, want [peer-1 peer-4]", selected)
++	}
++	if got := peerStatus(s, "peer-5"); got != domain.PeerQuarantined {
++		t.Fatalf("refresh or selection changed quarantine to %s", got)
++	}
++
++	// 6. Explicit demo reset clears quarantine and audits it.
++	action("reset")
++	if got := peerStatus(s, "peer-5"); got != domain.PeerOffline {
++		t.Fatalf("after reset peer-5 is %s, want OFFLINE", got)
++	}
++	cleared := eventsOf(s, "PEER_QUARANTINE_CLEARED")
++	if len(cleared) != 1 || cleared[0].Payload["peer_id"] != "peer-5" || cleared[0].Payload["previous_status"] != string(domain.PeerQuarantined) || cleared[0].Actor != "demo-operator" {
++		t.Fatalf("quarantine clearing not audited correctly: %+v", cleared)
++	}
++	resets := eventsOf(s, "DEMO_RESET")
++	if len(resets) != 1 || resets[0].Sequence <= cleared[0].Sequence {
++		t.Fatalf("DEMO_RESET missing or recorded before quarantine clearing: %+v", resets)
++	}
++	if ids, ok := resets[0].Payload["quarantine_cleared"].([]string); !ok || strings.Join(ids, ",") != "peer-5" {
++		t.Fatalf("DEMO_RESET payload %v", resets[0].Payload)
++	}
++	if err := audit.Verify(s.chain.Events(), s.auditPublic); err != nil {
++		t.Fatalf("audit chain invalid after reset: %v", err)
++	}
++	s.mu.RLock()
++	stale := s.epoch != nil || s.collector != nil || s.issuerPrivate != nil || s.authorizationHash != "" || s.authorization.EpochID != "" || len(s.trust) != 0 || len(s.automation.Selected) != 0 || s.automation.Switches != 0
++	for _, p := range s.peers {
++		if p.Status != domain.PeerOffline || !p.LastHeartbeat.IsZero() {
++			stale = true
++		}
++	}
++	s.mu.RUnlock()
++	if stale {
++		t.Fatal("reset left stale epoch, issuer, peer, trust or automation state")
++	}
++	// After the reset the key can be re-verified from fresh evidence.
++	if e := probe("peer-5"); e.Verdict != "ELIGIBLE" || peerStatus(s, "peer-5") != domain.PeerVerified {
++		t.Fatalf("peer-5 not re-verifiable after reset: %+v", e)
++	}
++}
++
++// challengeStatements asks a peer directly for a challenge response and
++// returns how many signed statements it produced: one when honest, two while
++// its lab equivocation fault is active.
++func challengeStatements(t *testing.T, url string) int {
++	t.Helper()
++	status, body := postJSON(t, url+"/internal/challenge", map[string]string{"challenge": "fresh-direct-challenge-0001"})
++	if status != 200 {
++		t.Fatalf("challenge: %d %s", status, body)
++	}
++	var out peer.ChallengeResponse
++	if err := json.Unmarshal(body, &out); err != nil {
++		t.Fatal(err)
++	}
++	return len(out.Statements)
++}
++
++// Regression F3: the explicit demo reset alone, with no prior restore-peer,
++// must clear both the coordinator's quarantine and the peer-side lab
++// equivocation fault, so the peer re-verifies and stays verified.
++func TestDemoResetDirectlyClearsQuarantineAndPeerFault(t *testing.T) {
++	t.Setenv("PHOENIX_LAB", "true")
++	urls := map[string]string{}
++	for id, seed := range testSeeds {
++		ts := httptest.NewServer(peer.New(id, "unused", seed).Handler())
++		t.Cleanup(ts.Close)
++		urls[id] = ts.URL
++	}
++	stub := okServer(t)
++	s := New(Config{PeerURLs: urls, Threshold: 3, RequireChallenges: true, IAMURL: stub.URL, PaymentURL: stub.URL})
++	coord := httptest.NewServer(s.Handler())
++	t.Cleanup(coord.Close)
++	ctx := context.Background()
++	probe := func(id string) TrustEvidence {
++		e := s.probePeer(ctx, id, urls[id])
++		s.mu.Lock()
++		s.applyEvidenceLocked(e)
++		s.mu.Unlock()
++		return e
++	}
++
++	// 1 and 2. Equivocation on peer-2, observed and quarantined by the coordinator.
++	if err := post(s.client, urls["peer-2"]+"/lab/equivocate"); err != nil {
++		t.Fatal(err)
++	}
++	if n := challengeStatements(t, urls["peer-2"]); n != 2 {
++		t.Fatalf("lab fault not active on peer: %d statements", n)
++	}
++	if e := probe("peer-2"); e.Verdict != "EQUIVOCATION" || peerStatus(s, "peer-2") != domain.PeerQuarantined {
++		t.Fatalf("peer-2 not quarantined: %+v", e)
++	}
++
++	// 3 and 4. No restore-peer: invoke the explicit demo reset directly.
++	if status, body := postJSON(t, coord.URL+"/api/actions/reset", nil); status != 200 {
++		t.Fatalf("reset: %d %s", status, body)
++	}
++
++	// 5. Coordinator quarantine cleared and audited; peer-side fault cleared.
++	if got := peerStatus(s, "peer-2"); got != domain.PeerOffline {
++		t.Fatalf("after reset peer-2 is %s, want OFFLINE", got)
++	}
++	cleared := eventsOf(s, "PEER_QUARANTINE_CLEARED")
++	if len(cleared) != 1 || cleared[0].Payload["peer_id"] != "peer-2" || cleared[0].Payload["previous_status"] != string(domain.PeerQuarantined) {
++		t.Fatalf("quarantine clearing not audited: %+v", cleared)
++	}
++	if n := challengeStatements(t, urls["peer-2"]); n != 1 {
++		t.Fatalf("peer-side equivocation fault survived reset: %d statements", n)
++	}
++	if err := audit.Verify(s.chain.Events(), s.auditPublic); err != nil {
++		t.Fatalf("audit chain invalid after reset: %v", err)
++	}
++
++	// 6. Fresh coordinator challenges succeed and the peer stays VERIFIED
++	// across repeated probes, not just the first one.
++	for i := 0; i < 3; i++ {
++		e := probe("peer-2")
++		if e.Verdict != "ELIGIBLE" || !e.IdentityVerified {
++			t.Fatalf("probe %d after reset: %+v", i+1, e)
++		}
++		if got := peerStatus(s, "peer-2"); got != domain.PeerVerified {
++			t.Fatalf("probe %d after reset: peer-2 is %s, want VERIFIED", i+1, got)
++		}
++	}
++	if n := len(eventsOf(s, "PEER_QUARANTINED")); n != 1 {
++		t.Fatalf("peer-2 re-quarantined after reset: %d quarantine events", n)
++	}
++}
++
++// Regression F3: if any peer cannot be reached during reset, the reset is
++// reported as failed (502) and the coordinator keeps the quarantine: nothing
++// is cleared or recorded as cleared.
++func TestDemoResetFailureKeepsQuarantine(t *testing.T) {
++	t.Setenv("PHOENIX_LAB", "true")
++	urls := map[string]string{}
++	for id, seed := range testSeeds {
++		ts := httptest.NewServer(peer.New(id, "unused", seed).Handler())
++		t.Cleanup(ts.Close)
++		urls[id] = ts.URL
++	}
++	stub := okServer(t)
++	s := New(Config{PeerURLs: urls, Threshold: 3, RequireChallenges: true, IAMURL: stub.URL, PaymentURL: stub.URL})
++	coord := httptest.NewServer(s.Handler())
++	t.Cleanup(coord.Close)
++	if err := post(s.client, urls["peer-2"]+"/lab/equivocate"); err != nil {
++		t.Fatal(err)
++	}
++	e := s.probePeer(context.Background(), "peer-2", urls["peer-2"])
++	s.mu.Lock()
++	s.applyEvidenceLocked(e)
++	s.mu.Unlock()
++	if peerStatus(s, "peer-2") != domain.PeerQuarantined {
++		t.Fatalf("peer-2 not quarantined: %+v", e)
++	}
++	// peer-4's admin endpoint now fails.
++	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Error(w, "unavailable", http.StatusServiceUnavailable)
++	}))
++	t.Cleanup(failing.Close)
++	s.cfg.PeerURLs["peer-4"] = failing.URL
++	if status, body := postJSON(t, coord.URL+"/api/actions/reset", nil); status != http.StatusBadGateway {
++		t.Fatalf("reset with unreachable peer: %d %s, want 502", status, body)
++	}
++	if got := peerStatus(s, "peer-2"); got != domain.PeerQuarantined {
++		t.Fatalf("failed reset changed quarantine to %s", got)
++	}
++	if n := len(eventsOf(s, "PEER_QUARANTINE_CLEARED")) + len(eventsOf(s, "DEMO_RESET")); n != 0 {
++		t.Fatalf("failed reset recorded %d clearing/reset events", n)
++	}
++}
++
++// Regression F3: REVOKED is preserved by reachability toggles and by fresh
++// evidence, and cleared (with an audit record) only by the demo reset.
++func TestSetPeerOnlinePreservesRevokedStatus(t *testing.T) {
++	target := okServer(t)
++	s := New(Config{PeerURLs: map[string]string{"peer-5": target.URL}, Threshold: 3, IAMURL: target.URL, PaymentURL: target.URL})
++	p := s.peers["peer-5"]
++	p.Status = domain.PeerRevoked
++	s.peers["peer-5"] = p
++	for _, online := range []bool{false, true} {
++		if err := s.setPeerOnline("peer-5", online); err != nil {
++			t.Fatal(err)
++		}
++		if got := peerStatus(s, "peer-5"); got != domain.PeerRevoked {
++			t.Fatalf("setPeerOnline(%t) changed REVOKED to %s", online, got)
++		}
++	}
++	s.mu.Lock()
++	s.applyEvidenceLocked(TrustEvidence{PeerID: "peer-5", Verdict: "ELIGIBLE", IdentityVerified: true})
++	s.mu.Unlock()
++	if got := peerStatus(s, "peer-5"); got != domain.PeerRevoked {
++		t.Fatalf("fresh evidence changed REVOKED to %s", got)
++	}
++	coord := httptest.NewServer(s.Handler())
++	t.Cleanup(coord.Close)
++	if status, body := postJSON(t, coord.URL+"/api/actions/reset", nil); status != 200 {
++		t.Fatalf("reset: %d %s", status, body)
++	}
++	cleared := eventsOf(s, "PEER_QUARANTINE_CLEARED")
++	if len(cleared) != 1 || cleared[0].Payload["previous_status"] != string(domain.PeerRevoked) {
++		t.Fatalf("revocation clearing not audited: %+v", cleared)
++	}
++	if got := peerStatus(s, "peer-5"); got != domain.PeerOffline {
++		t.Fatalf("after reset peer-5 is %s, want OFFLINE", got)
++	}
++}

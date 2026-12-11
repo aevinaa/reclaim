@@ -1,0 +1,630 @@
+--- /dev/null
++++ b/phoenix/crypto/domain.go
+@@ -0,0 +1,74 @@
++package crypto
++
++import (
++	"crypto/ed25519"
++	"errors"
++)
++
++// SignatureDomain names the single purpose a member-key signature may serve.
++// Every member-key signature over a hash is made over DomainMessage(domain,
++// hash), never over the bare hash, so a signature produced for one purpose
++// can never verify for another.
++type SignatureDomain string
++
++const (
++	// DomainCapsuleWitness: a peer witnessed a Trust Capsule hash.
++	DomainCapsuleWitness SignatureDomain = "phoenixmesh/v1/capsule-witness"
++	// DomainEpochVote: a peer voted for a recovery epoch authorization hash.
++	DomainEpochVote SignatureDomain = "phoenixmesh/v1/epoch-vote"
++)
++
++// DomainMessage returns the exact bytes signed for domain d over hash:
++//
++//	<domain> "\n" <hash>
++//
++// hash must be a canonical SHA-256 digest as produced by Hash (64 lowercase
++// hex characters). The domain strings differ within their own bytes, so no
++// message in one domain can equal a message in another, whatever the hash.
++func DomainMessage(d SignatureDomain, hash string) ([]byte, error) {
++	switch d {
++	case DomainCapsuleWitness, DomainEpochVote:
++	default:
++		return nil, errors.New("unknown signature domain")
++	}
++	if !isCanonicalHash(hash) {
++		return nil, errors.New("signed hash must be 64 lowercase hex characters")
++	}
++	return []byte(string(d) + "\n" + hash), nil
++}
++
++// SignDomain signs hash for exactly one purpose.
++func SignDomain(priv ed25519.PrivateKey, d SignatureDomain, hash string) (string, error) {
++	msg, err := DomainMessage(d, hash)
++	if err != nil {
++		return "", err
++	}
++	return Sign(priv, msg), nil
++}
++
++// VerifyDomain reports whether sig is pub's signature over hash in domain d.
++// There is no fallback to unprefixed signatures. A missing or malformed public
++// key (for example, an identity absent from membership) verifies nothing.
++func VerifyDomain(pub ed25519.PublicKey, d SignatureDomain, hash, sig string) bool {
++	if len(pub) != ed25519.PublicKeySize {
++		return false
++	}
++	msg, err := DomainMessage(d, hash)
++	if err != nil {
++		return false
++	}
++	return Verify(pub, msg, sig)
++}
++
++func isCanonicalHash(h string) bool {
++	if len(h) != 64 {
++		return false
++	}
++	for i := 0; i < len(h); i++ {
++		c := h[i]
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
++			return false
++		}
++	}
++	return true
++}
+--- /dev/null
++++ b/phoenix/crypto/domain_test.go
+@@ -0,0 +1,102 @@
++package crypto
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++)
++
++func testHash(label string) string { return Hash([]byte(label)) }
++
++func TestDomainSignaturesVerifyOnlyInTheirOwnDomain(t *testing.T) {
++	pub, priv := DeterministicKey("domain-test-signer")
++	h := testHash("shared-hash")
++
++	witness, err := SignDomain(priv, DomainCapsuleWitness, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	vote, err := SignDomain(priv, DomainEpochVote, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// 1 and 2: each signature verifies in its own domain.
++	if !VerifyDomain(pub, DomainCapsuleWitness, h, witness) {
++		t.Fatal("valid capsule-witness signature rejected")
++	}
++	if !VerifyDomain(pub, DomainEpochVote, h, vote) {
++		t.Fatal("valid epoch-vote signature rejected")
++	}
++	// 3 and 4: identical hash bytes, wrong purpose.
++	if VerifyDomain(pub, DomainEpochVote, h, witness) {
++		t.Fatal("capsule-witness signature accepted as an epoch vote")
++	}
++	if VerifyDomain(pub, DomainCapsuleWitness, h, vote) {
++		t.Fatal("epoch-vote signature accepted as a capsule witness")
++	}
++}
++
++func TestDomainVerificationRejectsLegacyTamperedAndUnknownKeys(t *testing.T) {
++	pub, priv := DeterministicKey("domain-test-signer")
++	otherPub, _ := DeterministicKey("domain-test-unregistered")
++	h := testHash("authorization")
++	vote, _ := SignDomain(priv, DomainEpochVote, h)
++
++	// 5: an unprefixed (pre-domain-separation) signature verifies in no domain.
++	legacy := Sign(priv, []byte(h))
++	for _, d := range []SignatureDomain{DomainEpochVote, DomainCapsuleWitness} {
++		if VerifyDomain(pub, d, h, legacy) {
++			t.Fatalf("legacy unprefixed signature accepted in %s", d)
++		}
++	}
++	// 6: a different (tampered) hash.
++	if VerifyDomain(pub, DomainEpochVote, testHash("authorization-tampered"), vote) {
++		t.Fatal("signature accepted for a tampered hash")
++	}
++	// 7: a key outside membership, and a missing key (nil from a map miss).
++	if VerifyDomain(otherPub, DomainEpochVote, h, vote) {
++		t.Fatal("signature accepted under an unregistered key")
++	}
++	if VerifyDomain(nil, DomainEpochVote, h, vote) {
++		t.Fatal("signature accepted with no key")
++	}
++	// Corrupted signature bytes.
++	if VerifyDomain(pub, DomainEpochVote, h, vote[:len(vote)-2]+"AA") {
++		t.Fatal("corrupted signature accepted")
++	}
++}
++
++func TestDomainMessageFormatIsCanonical(t *testing.T) {
++	h := testHash("x")
++	msg, err := DomainMessage(DomainEpochVote, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := []byte("phoenixmesh/v1/epoch-vote\n" + h); !bytes.Equal(msg, want) {
++		t.Fatalf("vote message %q, want %q", msg, want)
++	}
++	msg, _ = DomainMessage(DomainCapsuleWitness, h)
++	if want := []byte("phoenixmesh/v1/capsule-witness\n" + h); !bytes.Equal(msg, want) {
++		t.Fatalf("witness message %q, want %q", msg, want)
++	}
++	for _, bad := range []string{
++		"",
++		"authorization",
++		strings.ToUpper(h),
++		h + "\n",
++		h[:63],
++		h + "0",
++		"phoenixmesh/v1/epoch-vote\n" + h,
++	} {
++		if _, err := DomainMessage(DomainEpochVote, bad); err == nil {
++			t.Fatalf("non-canonical hash %q accepted", bad)
++		}
++	}
++	if _, err := DomainMessage("phoenixmesh/v1/other", h); err == nil {
++		t.Fatal("unknown domain accepted")
++	}
++	_, priv := DeterministicKey("domain-test-signer")
++	if _, err := SignDomain(priv, DomainCapsuleWitness, "not-a-hash"); err == nil {
++		t.Fatal("signed a non-canonical hash")
++	}
++}
+--- a/phoenix/peer/server.go
++++ b/phoenix/peer/server.go
+@@ -132,7 +132,12 @@
+ 		httpx.Error(w, 503, errors.New("peer offline"))
+ 		return
+ 	}
+-	vote := map[string]string{"authorization_hash": req.AuthorizationHash, "vote_signature": phoenixcrypto.Sign(s.priv, []byte(req.AuthorizationHash))}
++	voteSignature, err := phoenixcrypto.SignDomain(s.priv, phoenixcrypto.DomainEpochVote, req.AuthorizationHash)
++	if err != nil {
++		httpx.Error(w, 400, err)
++		return
++	}
++	vote := map[string]string{"authorization_hash": req.AuthorizationHash, "vote_signature": voteSignature}
+ 	msg, err := s.envelope("RECOVERY_VOTE", req.Authorization.IncidentID, req.Authorization.EpochID, vote)
+ 	if err != nil {
+ 		httpx.Error(w, 500, err)
+@@ -162,7 +167,12 @@
+ 		httpx.Error(w, 503, errors.New("peer offline"))
+ 		return
+ 	}
+-	httpx.JSON(w, 200, map[string]string{"peer_id": s.ID, "capsule_hash": req.CapsuleHash, "signature": phoenixcrypto.Sign(s.priv, []byte(req.CapsuleHash))})
++	signature, err := phoenixcrypto.SignDomain(s.priv, phoenixcrypto.DomainCapsuleWitness, req.CapsuleHash)
++	if err != nil {
++		httpx.Error(w, 400, err)
++		return
++	}
++	httpx.JSON(w, 200, map[string]string{"peer_id": s.ID, "capsule_hash": req.CapsuleHash, "signature": signature})
+ }
+ func (s *Server) Run(ctx context.Context, addr string, security ...*httpx.Security) error {
+ 	var transport *httpx.Security
+--- /dev/null
++++ b/phoenix/peer/signing_test.go
+@@ -0,0 +1,119 @@
++package peer
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/membership"
++)
++
++// Demo seed for peer-1 (matches membership.Demo; demo-only key material).
++const testPeer1Seed = "zjPGJV_-bBTE1wymZYSDdnxRmQu5p2Rtgv4VzWImvYQ"
++
++func postPeer(t *testing.T, url string, v any) (int, []byte) {
++	t.Helper()
++	b, _ := json.Marshal(v)
++	resp, err := http.Post(url, "application/json", bytes.NewReader(b))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	var out bytes.Buffer
++	_, _ = out.ReadFrom(resp.Body)
++	return resp.StatusCode, out.Bytes()
++}
++
++func testAuthorization() (domain.EpochAuthorization, string) {
++	now := time.Now().UTC()
++	pub, _, _ := phoenixcrypto.NewKey()
++	a := domain.EpochAuthorization{EpochID: "PHX-TEST", IncidentID: "INC-TEST", CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 60, TrustSnapshotHash: phoenixcrypto.Hash([]byte("capsule")), EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++	b, _ := json.Marshal(a)
++	return a, phoenixcrypto.Hash(b)
++}
++
++func TestPeerSignaturesAreDomainSeparated(t *testing.T) {
++	_, keys := membership.Demo()
++	pub := keys["peer-1"]
++	ts := httptest.NewServer(New("peer-1", "http://unused", testPeer1Seed).Handler())
++	defer ts.Close()
++
++	// Capsule witness endpoint: witness domain only.
++	capsuleHash := phoenixcrypto.Hash([]byte("capsule"))
++	status, body := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": capsuleHash})
++	if status != 200 {
++		t.Fatalf("witness: %d %s", status, body)
++	}
++	var w struct{ Signature string }
++	if err := json.Unmarshal(body, &w); err != nil {
++		t.Fatal(err)
++	}
++	if !phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainCapsuleWitness, capsuleHash, w.Signature) {
++		t.Fatal("witness endpoint signature does not verify as a capsule witness")
++	}
++	if phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, capsuleHash, w.Signature) {
++		t.Fatal("witness endpoint signature verifies as an epoch vote")
++	}
++	if phoenixcrypto.Verify(pub, []byte(capsuleHash), w.Signature) {
++		t.Fatal("witness endpoint still produces an unprefixed signature")
++	}
++
++	// Sign-vote endpoint: vote domain only.
++	authorization, authHash := testAuthorization()
++	status, body = postPeer(t, ts.URL+"/internal/sign-vote", map[string]any{"authorization_hash": authHash, "authorization": authorization})
++	if status != 200 {
++		t.Fatalf("sign-vote: %d %s", status, body)
++	}
++	var msg domain.SignedMessage
++	if err := json.Unmarshal(body, &msg); err != nil {
++		t.Fatal(err)
++	}
++	var vote struct {
++		AuthorizationHash string `json:"authorization_hash"`
++		VoteSignature     string `json:"vote_signature"`
++	}
++	if err := json.Unmarshal(msg.Payload, &vote); err != nil {
++		t.Fatal(err)
++	}
++	if vote.AuthorizationHash != authHash || !phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, authHash, vote.VoteSignature) {
++		t.Fatal("sign-vote signature does not verify as an epoch vote")
++	}
++	if phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainCapsuleWitness, authHash, vote.VoteSignature) {
++		t.Fatal("sign-vote signature verifies as a capsule witness")
++	}
++	if phoenixcrypto.Verify(pub, []byte(authHash), vote.VoteSignature) {
++		t.Fatal("sign-vote still produces an unprefixed signature")
++	}
++}
++
++// The F1 attack: submit an authorization hash to the witness endpoint, which
++// performs none of sign-vote's checks. The returned signature must not be
++// usable as a recovery vote for that authorization.
++func TestWitnessEndpointCannotMintRecoveryVotes(t *testing.T) {
++	_, keys := membership.Demo()
++	ts := httptest.NewServer(New("peer-1", "http://unused", testPeer1Seed).Handler())
++	defer ts.Close()
++	_, authHash := testAuthorization()
++	status, body := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": authHash})
++	if status != 200 {
++		t.Fatalf("witness: %d %s", status, body)
++	}
++	var w struct{ Signature string }
++	if err := json.Unmarshal(body, &w); err != nil {
++		t.Fatal(err)
++	}
++	if phoenixcrypto.VerifyDomain(keys["peer-1"], phoenixcrypto.DomainEpochVote, authHash, w.Signature) {
++		t.Fatal("witness endpoint minted a valid recovery vote")
++	}
++	// Non-canonical input is refused rather than signed.
++	for _, bad := range []string{"not-a-hash", "phoenixmesh/v1/epoch-vote\n" + authHash} {
++		if status, _ := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": bad}); status != http.StatusBadRequest {
++			t.Fatalf("witness of %q returned %d, want 400", bad, status)
++		}
++	}
++}
+--- a/phoenix/coordinator/server.go
++++ b/phoenix/coordinator/server.go
+@@ -413,7 +413,7 @@
+ 				}
+ 				err = json.NewDecoder(resp.Body).Decode(&out)
+ 				resp.Body.Close()
+-				if err != nil || resp.StatusCode != 200 || out.PeerID != id || out.CapsuleHash != h || !phoenixcrypto.Verify(s.memberKeys[id], []byte(h), out.Signature) {
++				if err != nil || resp.StatusCode != 200 || out.PeerID != id || out.CapsuleHash != h || !s.witnessSignatureValid(id, h, out.Signature) {
+ 					continue
+ 				}
+ 				s.mu.Lock()
+@@ -440,6 +440,14 @@
+ 		}
+ 	}
+ }
++
++// witnessSignatureValid accepts only a capsule-witness-domain signature by
++// the registered membership key for id. Vote-domain and unprefixed
++// signatures over the same hash are rejected.
++func (s *State) witnessSignatureValid(id, capsuleHash, signature string) bool {
++	return phoenixcrypto.VerifyDomain(s.memberKeys[id], phoenixcrypto.DomainCapsuleWitness, capsuleHash, signature)
++}
++
+ func (s *State) Start(ctx context.Context) {
+ 	go s.bootstrapWitnesses(ctx)
+ 	if s.cfg.RequireChallenges {
+--- /dev/null
++++ b/phoenix/coordinator/signature_domain_test.go
+@@ -0,0 +1,124 @@
++package coordinator
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/phoenixmesh/phoenixmesh/apps/ledger"
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/quorum"
++)
++
++// witnessFromPeer calls a real peer's /internal/witness endpoint for hash.
++func witnessFromPeer(t *testing.T, s *State, id, hash string) string {
++	t.Helper()
++	status, body := postJSON(t, s.cfg.PeerURLs[id]+"/internal/witness", map[string]string{"capsule_hash": hash})
++	if status != 200 {
++		t.Fatalf("witness %s: %d %s", id, status, body)
++	}
++	var out struct {
++		PeerID, CapsuleHash, Signature string
++	}
++	if err := json.Unmarshal(body, &out); err != nil {
++		t.Fatal(err)
++	}
++	return out.Signature
++}
++
++// Coordinator witness collection accepts only witness-domain signatures by
++// the registered key for that peer.
++func TestCoordinatorWitnessVerificationIsDomainSeparated(t *testing.T) {
++	f := newVoteFixture(t)
++	h := f.s.capsule.Hash
++	priv1, _ := phoenixcrypto.PrivateFromSeed(testSeeds["peer-1"])
++	priv2, _ := phoenixcrypto.PrivateFromSeed(testSeeds["peer-2"])
++
++	if !f.s.witnessSignatureValid("peer-1", h, witnessFromPeer(t, f.s, "peer-1", h)) {
++		t.Fatal("real peer capsule witness rejected")
++	}
++	vote, err := phoenixcrypto.SignDomain(priv1, phoenixcrypto.DomainEpochVote, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	otherMember, _ := phoenixcrypto.SignDomain(priv2, phoenixcrypto.DomainCapsuleWitness, h)
++	tampered, _ := phoenixcrypto.SignDomain(priv1, phoenixcrypto.DomainCapsuleWitness, phoenixcrypto.Hash([]byte("other capsule")))
++	for name, tc := range map[string]struct{ id, sig string }{
++		"vote-domain signature": {"peer-1", vote},
++		"legacy raw signature":  {"peer-1", phoenixcrypto.Sign(priv1, []byte(h))},
++		"another member's key":  {"peer-1", otherMember},
++		"other capsule hash":    {"peer-1", tampered},
++		"unregistered peer":     {"peer-6", witnessFromPeer(t, f.s, "peer-1", h)},
++	} {
++		if f.s.witnessSignatureValid(tc.id, h, tc.sig) {
++			t.Fatalf("%s accepted as a capsule witness", name)
++		}
++	}
++}
++
++// End to end: an authorization carrying witness signatures for the exact
++// authorization hash, obtained from the real peers' witness endpoint, is
++// refused by the coordinator's collector and by the independent ledger. The
++// same flow with genuine votes still succeeds.
++func TestWitnessSignaturesCannotAuthorizeRecovery(t *testing.T) {
++	f := newVoteFixture(t)
++	f.s.mu.RLock()
++	authHash := f.s.authorizationHash
++	f.s.mu.RUnlock()
++
++	// Collector boundary.
++	c := quorum.New(3, f.s.memberKeys)
++	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++		if err := c.Add(quorum.Vote{PeerID: id, AuthorizationHash: authHash, Signature: witnessFromPeer(t, f.s, id, authHash)}, authHash); err == nil {
++			t.Fatalf("witness signature from %s accepted as a vote", id)
++		}
++	}
++
++	// Genuine five-peer flow: three real votes activate and the ledger accepts.
++	f.mustVote(t, "peer-1", "peer-2", "peer-3")
++	status, body := postJSON(t, f.coord.URL+"/api/credentials", validCredentialRequest)
++	if status != 200 {
++		t.Fatalf("credential: %d %s", status, body)
++	}
++	var cred struct{ Token string }
++	if err := json.Unmarshal(body, &cred); err != nil {
++		t.Fatal(err)
++	}
++	led := httptest.NewServer(ledger.New(f.coord.URL, "").Handler())
++	t.Cleanup(led.Close)
++	pay := func() int {
++		req, _ := http.NewRequest(http.MethodPost, led.URL+"/transactions", bytes.NewReader([]byte(`{"amount":42}`)))
++		req.Header.Set("Authorization", "Bearer "+cred.Token)
++		resp, err := http.DefaultClient.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		return resp.StatusCode
++	}
++	if got := pay(); got != http.StatusCreated {
++		t.Fatalf("ledger rejected genuinely authorized credential: %d", got)
++	}
++
++	// Ledger boundary: swap the published signatures for witness signatures
++	// over the same authorization hash. Everything else is unchanged.
++	witnesses := map[string]string{}
++	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++		witnesses[id] = witnessFromPeer(t, f.s, id, authHash)
++	}
++	f.s.mu.Lock()
++	genuine := f.s.epoch.AuthorizationSignatures
++	f.s.epoch.AuthorizationSignatures = witnesses
++	f.s.mu.Unlock()
++	if got := pay(); got == http.StatusCreated {
++		t.Fatal("ledger accepted witness signatures in place of recovery votes")
++	}
++	f.s.mu.Lock()
++	f.s.epoch.AuthorizationSignatures = genuine
++	f.s.mu.Unlock()
++	if got := pay(); got != http.StatusCreated {
++		t.Fatalf("ledger rejected restored genuine votes: %d", got)
++	}
++}
+--- a/phoenix/quorum/quorum.go
++++ b/phoenix/quorum/quorum.go
+@@ -37,7 +37,7 @@
+ 	if _, ok = c.votes[v.PeerID]; ok {
+ 		return errors.New("duplicate vote")
+ 	}
+-	if !phoenixcrypto.Verify(pub, []byte(expected), v.Signature) {
++	if !phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, expected, v.Signature) {
+ 		return errors.New("invalid vote signature")
+ 	}
+ 	c.votes[v.PeerID] = v
+--- a/phoenix/quorum/quorum_test.go
++++ b/phoenix/quorum/quorum_test.go
+@@ -6,6 +6,15 @@
+ 	"testing"
+ )
+ 
++func voteSig(t *testing.T, priv ed25519.PrivateKey, h string) string {
++	t.Helper()
++	sig, err := phoenixcrypto.SignDomain(priv, phoenixcrypto.DomainEpochVote, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return sig
++}
++
+ func TestIndependentQuorum(t *testing.T) {
+ 	keys := map[string]ed25519.PublicKey{}
+ 	privs := map[string]ed25519.PrivateKey{}
+@@ -15,25 +24,66 @@
+ 		privs[id] = priv
+ 	}
+ 	c := New(3, keys)
+-	h := "authorization"
++	h := phoenixcrypto.Hash([]byte("authorization"))
+ 	for _, id := range []string{"p1", "p2"} {
+-		if err := c.Add(Vote{PeerID: id, AuthorizationHash: h, Signature: phoenixcrypto.Sign(privs[id], []byte(h))}, h); err != nil {
++		if err := c.Add(Vote{PeerID: id, AuthorizationHash: h, Signature: voteSig(t, privs[id], h)}, h); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 	}
+ 	if c.Authorized() {
+ 		t.Fatal("2-of-3 activated")
+ 	}
+-	if err := c.Add(Vote{PeerID: "p2", AuthorizationHash: h, Signature: phoenixcrypto.Sign(privs["p2"], []byte(h))}, h); err == nil {
++	if err := c.Add(Vote{PeerID: "p2", AuthorizationHash: h, Signature: voteSig(t, privs["p2"], h)}, h); err == nil {
+ 		t.Fatal("duplicate vote accepted")
+ 	}
+ 	if err := c.Add(Vote{PeerID: "unknown", AuthorizationHash: h}, h); err == nil {
+ 		t.Fatal("unknown voter accepted")
+ 	}
+-	if err := c.Add(Vote{PeerID: "p3", AuthorizationHash: h, Signature: phoenixcrypto.Sign(privs["p3"], []byte(h))}, h); err != nil {
++	if err := c.Add(Vote{PeerID: "p3", AuthorizationHash: h, Signature: voteSig(t, privs["p3"], h)}, h); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if !c.Authorized() {
+ 		t.Fatal("3-of-3 did not activate")
+ 	}
+ }
++
++// The collector accepts only epoch-vote-domain signatures. A capsule-witness
++// signature or an unprefixed signature over the very same hash is rejected
++// and is not counted toward quorum.
++func TestCollectorRejectsWitnessAndLegacySignatures(t *testing.T) {
++	keys := map[string]ed25519.PublicKey{}
++	privs := map[string]ed25519.PrivateKey{}
++	for _, id := range []string{"p1", "p2", "p3"} {
++		keys[id], privs[id] = phoenixcrypto.DeterministicKey(id)
++	}
++	_, outsider := phoenixcrypto.DeterministicKey("outsider")
++	h := phoenixcrypto.Hash([]byte("authorization"))
++	witness, err := phoenixcrypto.SignDomain(privs["p1"], phoenixcrypto.DomainCapsuleWitness, h)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := New(3, keys)
++	for name, v := range map[string]Vote{
++		"witness signature":     {PeerID: "p1", AuthorizationHash: h, Signature: witness},
++		"legacy raw signature":  {PeerID: "p2", AuthorizationHash: h, Signature: phoenixcrypto.Sign(privs["p2"], []byte(h))},
++		"other member's key":    {PeerID: "p3", AuthorizationHash: h, Signature: voteSig(t, privs["p1"], h)},
++		"non-member's key":      {PeerID: "p3", AuthorizationHash: h, Signature: voteSig(t, outsider, h)},
++		"vote for another hash": {PeerID: "p3", AuthorizationHash: h, Signature: voteSig(t, privs["p3"], phoenixcrypto.Hash([]byte("tampered")))},
++	} {
++		if err := c.Add(v, h); err == nil {
++			t.Fatalf("%s accepted as a vote", name)
++		}
++	}
++	if n := c.Count(); n != 0 {
++		t.Fatalf("rejected signatures counted: %d", n)
++	}
++	// The same members can still cast proper votes afterwards.
++	for _, id := range []string{"p1", "p2", "p3"} {
++		if err := c.Add(Vote{PeerID: id, AuthorizationHash: h, Signature: voteSig(t, privs[id], h)}, h); err != nil {
++			t.Fatalf("%s: %v", id, err)
++		}
++	}
++	if !c.Authorized() {
++		t.Fatal("valid 3-of-3 votes did not authorize")
++	}
++}
+--- a/apps/ledger/server.go
++++ b/apps/ledger/server.go
+@@ -108,7 +108,7 @@
+ 	computed := phoenixcrypto.Hash(authBytes)
+ 	validSignatures := 0
+ 	for id, sig := range a.Signatures {
+-		if pub, ok := s.memberKeys[id]; ok && phoenixcrypto.Verify(pub, []byte(computed), sig) {
++		if pub, ok := s.memberKeys[id]; ok && phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, computed, sig) {
+ 			validSignatures++
+ 		}
+ 	}
+--- a/apps/ledger/server_test.go
++++ b/apps/ledger/server_test.go
+@@ -13,7 +13,7 @@
+ )
+ 
+ func TestLedgerIndependentlyEnforcesSignedAuthorization(t *testing.T) {
+-	for _, test := range []string{"valid", "zero outer threshold", "lower signed threshold", "two signatures", "extended outer expiry", "expired signed authorization", "wrong incident", "long token", "token after epoch", "wrong issuer", "excess permission", "future issued", "unknown signer"} {
++	for _, test := range []string{"valid", "zero outer threshold", "lower signed threshold", "two signatures", "extended outer expiry", "expired signed authorization", "wrong incident", "long token", "token after epoch", "wrong issuer", "excess permission", "future issued", "unknown signer", "witness signatures", "legacy raw signatures", "two votes and one witness"} {
+ 		t.Run(test, func(t *testing.T) {
+ 			now := time.Now().UTC().Truncate(time.Second)
+ 			pub, private, _ := phoenixcrypto.NewKey()
+@@ -54,7 +54,19 @@
+ 			hash := phoenixcrypto.Hash(bytes)
+ 			signatures := map[string]string{}
+ 			for id, priv := range privates {
+-				signatures[id] = phoenixcrypto.Sign(priv, []byte(hash))
++				// Correct recovery-authorization signatures are epoch-vote-domain.
++				sig, err := phoenixcrypto.SignDomain(priv, phoenixcrypto.DomainEpochVote, hash)
++				switch {
++				case test == "witness signatures", test == "two votes and one witness" && id == "c":
++					// Same key, same hash, capsule-witness purpose.
++					sig, err = phoenixcrypto.SignDomain(priv, phoenixcrypto.DomainCapsuleWitness, hash)
++				case test == "legacy raw signatures":
++					sig = phoenixcrypto.Sign(priv, []byte(hash))
++				}
++				if err != nil {
++					t.Fatal(err)
++				}
++				signatures[id] = sig
+ 			}
+ 			if test == "two signatures" {
+ 				delete(signatures, "c")

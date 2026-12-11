@@ -1,0 +1,143 @@
+# RECLAIM v2 CI — produces the evidence the acceptance checklist asks for
+# ([U] [C] [P] [SP] [SC] [FE]). Real modules from proxy.golang.org, checksums from sum.golang.org.
+name: ci
+
+on:
+  push:
+    branches: [security-architecture-hardening]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.26.6"
+
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "${{ env.GO_VERSION }}", cache-dependency-path: backend/go.sum }
+      - name: Module list (A5 evidence)
+        run: |
+          go mod download
+          go mod verify
+          go list -m all
+      - run: go vet ./...
+      - run: go vet -tags "failpoints lab system" ./...
+      - name: Unit, component and adversarial tests with the race detector (A6)
+        run: go test -race -count=1 ./...
+      - name: Lab-build tests (Byzantine peer)
+        run: go test -race -count=1 -tags lab ./services/peer
+      - name: Commit-fence failpoint suite, 50 seeds (M8)
+        run: go test -race -count=1 -tags failpoints -v -run 'TestFence|TestIdempotency|TestReceipt|TestIssuer|TestRecovery|TestBare' ./services/ledger
+
+  opa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: open-policy-agent/setup-opa@v2
+        with: { version: "1.4.2" }
+      - name: Rego policy tests (D8, L4, U2)
+        run: opa test -v backend/policy
+
+  system-local:
+    needs: [go]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "${{ env.GO_VERSION }}", cache-dependency-path: backend/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Build the console
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Part B scenario, local profile (Y2)
+        working-directory: backend
+        env: { RECLAIM_E2E_EVIDENCE: "${{ runner.temp }}/evidence" }
+        run: go test -tags system -count=1 -timeout 40m -v ./tests/system
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "system-local-${{ matrix.os }}", path: "${{ runner.temp }}/evidence" }
+
+  system-compose:
+    needs: [go]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "${{ env.GO_VERSION }}", cache-dependency-path: backend/go.sum }
+      - name: Compose model checks (C5, B7, B11, U4)
+        working-directory: backend
+        run: go test -count=1 -v ./tests/compose
+      - name: Build the image
+        run: docker compose build
+      - name: Part B scenario, Compose profile (X1–X3)
+        working-directory: backend
+        env:
+          RECLAIM_E2E_PROFILE: compose
+          RECLAIM_E2E_EVIDENCE: "${{ runner.temp }}/evidence"
+        run: |
+          export LEDGER_DB_PASSWORD="$(openssl rand -hex 24)"
+          go test -tags system -count=1 -timeout 50m -v ./tests/system
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: system-compose, path: "${{ runner.temp }}/evidence" }
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - run: npm run check:fixtures
+
+  console-e2e:
+    needs: [go, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "${{ env.GO_VERSION }}", cache-dependency-path: backend/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - name: Start the local profile with test operators
+        env: { RECLAIM_E2E_PASSWORD: "${{ github.run_id }}-console-e2e" }
+        run: |
+          (cd frontend && npm ci && npm run build)
+          mkdir -p bin && (cd backend && go build -o ../bin/ ./cmd/phoenix ./cmd/reclaim)
+          ./bin/reclaim init --dir deploy --policy backend/policy
+          # Console tests never sign, but signing roles must be enrolled with a public key:
+          # throw-away Ed25519 keys from openssl (base64url of the raw 32-byte public key).
+          for u in alice:RecoveryOperator bob:RecoveryApprover carol:SecurityAnalyst dave:Auditor; do
+            id=${u%%:*}; role=${u##*:}; key=""
+            if [ "$role" != Auditor ]; then
+              openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/$id.pem"
+              pub=$(openssl pkey -in "$RUNNER_TEMP/$id.pem" -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=')
+              key="--key $pub"
+            fi
+            echo "$RECLAIM_E2E_PASSWORD" | ./bin/reclaim ea enroll-operator --dir deploy --id "$id" --name "$id" --roles "$role" --password-stdin $key
+          done
+          ./bin/reclaim local up --dir deploy --bin bin/phoenix --policy backend/policy --console frontend/dist --lab
+      - name: Playwright (V4–V11, W1–W7)
+        working-directory: frontend
+        env: { RECLAIM_E2E_PASSWORD: "${{ github.run_id }}-console-e2e", RECLAIM_E2E_FRESH: "1" }
+        run: npx playwright install --with-deps chromium && npm run e2e

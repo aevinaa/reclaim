@@ -1,0 +1,2204 @@
+--- /dev/null
++++ b/apps/ledger/normal_identity_test.go
+@@ -0,0 +1,300 @@
++package ledger
++
++import (
++	"crypto/ed25519"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/identity"
++)
++
++// fakeCoordinator serves a controllable /api/epoch/authorization response.
++type fakeCoordinator struct {
++	mu     sync.Mutex
++	status int
++	body   any
++}
++
++func (f *fakeCoordinator) set(status int, body any) {
++	f.mu.Lock()
++	f.status, f.body = status, body
++	f.mu.Unlock()
++}
++
++func (f *fakeCoordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	f.mu.Lock()
++	status, body := f.status, f.body
++	f.mu.Unlock()
++	if status == 0 {
++		http.Error(w, "unavailable", http.StatusServiceUnavailable)
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(body)
++}
++
++type ledgerClock struct {
++	mu sync.Mutex
++	t  time.Time
++}
++
++func (c *ledgerClock) Now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
++func (c *ledgerClock) Set(t time.Time) { c.mu.Lock(); c.t = t; c.mu.Unlock() }
++
++// recoveryScenario is one epoch authorization signed by a 3-member quorum.
++type recoveryScenario struct {
++	auth       domain.EpochAuthorization
++	hash       string
++	issuer     ed25519.PrivateKey
++	signatures map[string]string
++}
++
++type f5Fixture struct {
++	clock   *ledgerClock
++	coord   *fakeCoordinator
++	ledger  *Server
++	members map[string]ed25519.PrivateKey
++	normal  ed25519.PrivateKey
++}
++
++func newF5Fixture(t *testing.T) *f5Fixture {
++	t.Helper()
++	f := &f5Fixture{clock: &ledgerClock{t: time.Now().UTC().Truncate(time.Second)}, coord: &fakeCoordinator{}, members: map[string]ed25519.PrivateKey{}}
++	keys := map[string]ed25519.PublicKey{}
++	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++		keys[id], f.members[id], _ = phoenixcrypto.NewKey()
++	}
++	_, f.normal = phoenixcrypto.DeterministicKey("normal-iam")
++	srv := httptest.NewServer(f.coord)
++	t.Cleanup(srv.Close)
++	f.ledger = New(srv.URL, "", Config{MemberKeys: keys})
++	f.ledger.now = f.clock.Now
++	f.coord.set(http.StatusNotFound, map[string]any{"ok": false, "error": "no epoch"})
++	return f
++}
++
++// scenario builds an authorization over resources/workloads, signed by
++// signers (epoch-vote domain), valid from now for lifetime.
++func (f *f5Fixture) scenario(t *testing.T, suffix string, resources, workloads []string, lifetime time.Duration, signers ...string) recoveryScenario {
++	t.Helper()
++	now := f.clock.Now()
++	pub, priv, _ := phoenixcrypto.NewKey()
++	a := domain.EpochAuthorization{EpochID: "PHX-" + suffix, IncidentID: "INC-" + suffix, CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(-time.Second).Add(lifetime), Threshold: 3, AuthorizedWorkloads: workloads, AuthorizedResources: resources, MaximumCredentialTTL: 30, TrustSnapshotHash: phoenixcrypto.Hash([]byte("capsule")), EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++	b, _ := json.Marshal(a)
++	r := recoveryScenario{auth: a, hash: phoenixcrypto.Hash(b), issuer: priv, signatures: map[string]string{}}
++	for _, id := range signers {
++		sig, err := phoenixcrypto.SignDomain(f.members[id], phoenixcrypto.DomainEpochVote, r.hash)
++		if err != nil {
++			t.Fatal(err)
++		}
++		r.signatures[id] = sig
++	}
++	return r
++}
++
++func (r recoveryScenario) report(status, revocation string) map[string]any {
++	return map[string]any{"epoch_id": r.auth.EpochID, "status": status, "public_key": r.auth.EphemeralIssuerPublicKey, "revocation_state": revocation, "expires_at": r.auth.ExpiresAt, "threshold": 3, "signatures": r.signatures, "authorization_hash": r.hash, "authorization": r.auth}
++}
++
++// normalToken is a valid normal-IAM credential issued at the ledger's now.
++func (f *f5Fixture) normalToken(t *testing.T) string {
++	t.Helper()
++	now := f.clock.Now()
++	tok, err := identity.Issue(f.normal, identity.Claims{Iss: "https://normal-iam.local", Sub: "spiffe://phoenix.local/normal/payment-api", Aud: "ledger-service", Iat: now.Unix(), Nbf: now.Add(-time.Second).Unix(), Exp: now.Add(15 * time.Second).Unix(), JTI: phoenixcrypto.Nonce(), WorkloadID: "payment-api", Permissions: []string{"ledger:write"}, IssuerKeyID: "normal-iam-1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tok
++}
++
++// recoveryToken is a credential minted by the epoch's ephemeral issuer.
++func (f *f5Fixture) recoveryToken(t *testing.T, r recoveryScenario) string {
++	t.Helper()
++	now := f.clock.Now()
++	iss := "spiffe://phoenix.local/recovery/" + r.auth.EpochID
++	tok, err := identity.Issue(r.issuer, identity.Claims{Iss: iss, Sub: iss + "/payment-api", Aud: "ledger-service", Iat: now.Unix(), Nbf: now.Add(-time.Second).Unix(), Exp: now.Add(20 * time.Second).Unix(), JTI: phoenixcrypto.Nonce(), EpochID: r.auth.EpochID, IncidentID: r.auth.IncidentID, WorkloadID: "payment-api", CapsuleHash: r.auth.TrustSnapshotHash, Permissions: []string{"ledger:write"}, IssuerKeyID: "epoch-" + r.auth.EpochID})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tok
++}
++
++func (f *f5Fixture) accepts(t *testing.T, token string) error {
++	t.Helper()
++	_, err := f.ledger.verify(token)
++	return err
++}
++
++var (
++	ledgerOnly  = []string{"ledger-service"}
++	paymentOnly = []string{"payment-api"}
++	allSigners  = []string{"peer-1", "peer-2", "peer-3"}
++)
++
++// F5: during a quorum-authorized recovery covering this ledger, a normal-IAM
++// token is refused even if it was issued before the compromise, while the
++// recovery credential is accepted. When recovery ends, normal tokens work.
++func TestNormalTokensSuspendedDuringCoveringRecovery(t *testing.T) {
++	f := newF5Fixture(t)
++	// Before any recovery: normal identity works.
++	issuedBeforeCompromise := f.normalToken(t)
++	if err := f.accepts(t, issuedBeforeCompromise); err != nil {
++		t.Fatalf("healthy normal token refused: %v", err)
++	}
++	r := f.scenario(t, "RECOVER1", ledgerOnly, paymentOnly, 5*time.Minute, allSigners...)
++	f.coord.set(200, r.report("ACTIVE", "NONE"))
++
++	// The token issued before the compromise does not bypass recovery.
++	if err := f.accepts(t, issuedBeforeCompromise); err == nil || !strings.Contains(err.Error(), "suspended") {
++		t.Fatalf("pre-compromise normal token accepted during recovery: %v", err)
++	}
++	if err := f.accepts(t, f.normalToken(t)); err == nil {
++		t.Fatal("fresh normal token accepted during recovery")
++	}
++	// The recovery-authorized credential is accepted.
++	if err := f.accepts(t, f.recoveryToken(t, r)); err != nil {
++		t.Fatalf("valid recovery token refused: %v", err)
++	}
++	// DEGRADED is still an active recovery for this purpose.
++	f.coord.set(200, r.report("DEGRADED", "NONE"))
++	if err := f.accepts(t, f.normalToken(t)); err == nil {
++		t.Fatal("normal token accepted during DEGRADED recovery")
++	}
++}
++
++// F5: the ledger records the recovery itself. A coordinator that stops
++// reporting it (unreachable, 404 without an end report, or reporting another
++// epoch) does not lift the suspension before the signed expiry.
++func TestNormalTokenSuspensionSurvivesCoordinatorSilence(t *testing.T) {
++	f := newF5Fixture(t)
++	r := f.scenario(t, "RECOVER2", ledgerOnly, paymentOnly, 5*time.Minute, allSigners...)
++	f.coord.set(200, r.report("ACTIVE", "NONE"))
++	if err := f.accepts(t, f.normalToken(t)); err == nil {
++		t.Fatal("normal token accepted during recovery")
++	}
++	other := f.scenario(t, "OTHER001", []string{"other-service"}, paymentOnly, 5*time.Minute, allSigners...)
++	for name, set := range map[string]func(){
++		"coordinator unreachable": func() { f.coord.set(0, nil) },
++		"404 without end report":  func() { f.coord.set(404, map[string]any{"ok": false, "error": "no epoch"}) },
++		"404 ending another epoch": func() {
++			f.coord.set(404, map[string]any{"ok": false, "error": "no epoch", "ended_epoch_id": "PHX-ELSEWHER"})
++		},
++		"different epoch reported": func() { f.coord.set(200, other.report("ACTIVE", "NONE")) },
++		"revocation of a different authorization": func() {
++			forged := r.report("REVOKED", "BURNED")
++			forged["authorization_hash"] = phoenixcrypto.Hash([]byte("different authorization"))
++			f.coord.set(200, forged)
++		},
++	} {
++		set()
++		if err := f.accepts(t, f.normalToken(t)); err == nil {
++			t.Fatalf("%s: suspension lifted", name)
++		}
++	}
++	// It lapses at the signed expiry, on the ledger's own clock.
++	f.coord.set(0, nil)
++	f.clock.Set(r.auth.ExpiresAt)
++	if err := f.accepts(t, f.normalToken(t)); err != nil {
++		t.Fatalf("normal token refused after the recovery expired: %v", err)
++	}
++}
++
++// F5: explicit end reports for the same epoch restore normal identity.
++func TestNormalTokensReturnWhenRecoveryEnds(t *testing.T) {
++	for name, end := range map[string]func(r recoveryScenario) (int, any){
++		"burned":  func(r recoveryScenario) (int, any) { return 200, r.report("REVOKED", "BURNED") },
++		"revoked": func(r recoveryScenario) (int, any) { return 200, r.report("REVOKED", "SIGNER_QUARANTINED") },
++		"expired": func(r recoveryScenario) (int, any) { return 200, r.report("EXPIRED", "NONE") },
++		"reset": func(r recoveryScenario) (int, any) {
++			return 404, map[string]any{"ok": false, "error": "no epoch", "ended_epoch_id": r.auth.EpochID}
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := newF5Fixture(t)
++			r := f.scenario(t, "RECOVER3", ledgerOnly, paymentOnly, 5*time.Minute, allSigners...)
++			f.coord.set(200, r.report("ACTIVE", "NONE"))
++			recoveryToken := f.recoveryToken(t, r)
++			if err := f.accepts(t, f.normalToken(t)); err == nil {
++				t.Fatal("normal token accepted during recovery")
++			}
++			f.coord.set(end(r))
++			if err := f.accepts(t, f.normalToken(t)); err != nil {
++				t.Fatalf("normal token still refused after recovery %s: %v", name, err)
++			}
++			// An ended recovery authorizes nothing.
++			if err := f.accepts(t, recoveryToken); err == nil {
++				t.Fatalf("recovery token accepted after recovery %s", name)
++			}
++		})
++	}
++}
++
++// F5: a recovery that does not cover this ledger, or covers another
++// workload, does not suspend normal identity here.
++func TestNormalTokensUnaffectedByUnrelatedRecovery(t *testing.T) {
++	for name, scope := range map[string][2][]string{
++		"other resource": {{"other-service"}, paymentOnly},
++		"other workload": {ledgerOnly, {"reporting-api"}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := newF5Fixture(t)
++			r := f.scenario(t, "UNRELATE", scope[0], scope[1], 5*time.Minute, allSigners...)
++			f.coord.set(200, r.report("ACTIVE", "NONE"))
++			if err := f.accepts(t, f.normalToken(t)); err != nil {
++				t.Fatalf("normal token refused for an uncovered scope: %v", err)
++			}
++		})
++	}
++}
++
++// F5: only a quorum-verified, valid, active authorization suspends normal
++// identity (a coordinator cannot fabricate one), and none of these authorize
++// recovery credentials either.
++func TestInvalidRecoveryReportsNeitherSuspendNorAuthorize(t *testing.T) {
++	cases := map[string]func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any){
++		"two signatures": func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any) {
++			r := f.scenario(t, "INVALID1", ledgerOnly, paymentOnly, 5*time.Minute, "peer-1", "peer-2")
++			return r, r.report("ACTIVE", "NONE")
++		},
++		"witness-domain signatures": func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any) {
++			r := f.scenario(t, "INVALID2", ledgerOnly, paymentOnly, 5*time.Minute)
++			for id, priv := range f.members {
++				r.signatures[id], _ = phoenixcrypto.SignDomain(priv, phoenixcrypto.DomainCapsuleWitness, r.hash)
++			}
++			return r, r.report("ACTIVE", "NONE")
++		},
++		"lifetime over 10 minutes": func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any) {
++			r := f.scenario(t, "INVALID3", ledgerOnly, paymentOnly, 10*time.Minute+time.Second, allSigners...)
++			return r, r.report("ACTIVE", "NONE")
++		},
++		"burned": func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any) {
++			r := f.scenario(t, "INVALID4", ledgerOnly, paymentOnly, 5*time.Minute, allSigners...)
++			return r, r.report("ACTIVE", "BURNED")
++		},
++		"voting only": func(t *testing.T, f *f5Fixture) (recoveryScenario, map[string]any) {
++			r := f.scenario(t, "INVALID5", ledgerOnly, paymentOnly, 5*time.Minute, allSigners...)
++			return r, r.report("VOTING", "NONE")
++		},
++	}
++	for name, build := range cases {
++		t.Run(name, func(t *testing.T) {
++			f := newF5Fixture(t)
++			r, report := build(t, f)
++			f.coord.set(200, report)
++			if err := f.accepts(t, f.normalToken(t)); err != nil {
++				t.Fatalf("invalid recovery report suspended normal identity: %v", err)
++			}
++			if err := f.accepts(t, f.recoveryToken(t, r)); err == nil {
++				t.Fatal("invalid recovery report authorized a recovery token")
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/apps/ledger/recovery.go
+@@ -0,0 +1,146 @@
++package ledger
++
++import (
++	"encoding/json"
++	"errors"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/recovery"
++)
++
++// ledgerResource is the resource identity this service protects. It is the
++// audience every accepted credential must carry.
++const ledgerResource = "ledger-service"
++
++// epochState is the coordinator's /api/epoch/authorization response. Only the
++// quorum-signed Authorization inside it is trusted on its own; everything
++// else is cross-checked against it.
++type epochState struct {
++	EpochID           string                    `json:"epoch_id"`
++	Status            string                    `json:"status"`
++	PublicKey         string                    `json:"public_key"`
++	RevocationState   string                    `json:"revocation_state"`
++	ExpiresAt         time.Time                 `json:"expires_at"`
++	Threshold         int                       `json:"threshold"`
++	Signatures        map[string]string         `json:"signatures"`
++	AuthorizationHash string                    `json:"authorization_hash"`
++	Authorization     domain.EpochAuthorization `json:"authorization"`
++	// On 404, the coordinator names the epoch that an explicit reset ended.
++	EndedEpochID string `json:"ended_epoch_id"`
++}
++
++// recoveryRecord is an active recovery the ledger has itself verified as
++// quorum-signed. It is kept until the signed expiry or an explicit end report
++// for the same epoch, so the coordinator going silent cannot lift it.
++type recoveryRecord struct {
++	authorizationHash string
++	expiresAt         time.Time
++	workloads         []string
++	resources         []string
++}
++
++func (s *Server) fetchEpochState() (epochState, int, error) {
++	var a epochState
++	resp, err := s.client.Get(s.Coordinator + "/api/epoch/authorization")
++	if err != nil {
++		return a, 0, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != 200 && resp.StatusCode != 404 {
++		return a, resp.StatusCode, errors.New("recovery epoch unavailable")
++	}
++	if err = json.NewDecoder(resp.Body).Decode(&a); err != nil && resp.StatusCode == 200 {
++		return a, resp.StatusCode, err
++	}
++	return a, resp.StatusCode, nil
++}
++
++// quorumAuthorization independently validates everything about a reported
++// epoch that does not depend on a particular token: canonical structure and
++// lifetime (recovery.ValidateAuthorization, on the ledger's own clock),
++// consistency between the signed authorization and the surrounding report,
++// and at least the required number of epoch-vote signatures by distinct
++// registered members. Status and revocation are checked by the caller.
++func (s *Server) quorumAuthorization(a epochState, now time.Time) (domain.EpochAuthorization, error) {
++	auth := a.Authorization
++	authBytes, _ := json.Marshal(auth)
++	computed := phoenixcrypto.Hash(authBytes)
++	validSignatures := 0
++	for id, sig := range a.Signatures {
++		if pub, ok := s.memberKeys[id]; ok && phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, computed, sig) {
++			validSignatures++
++		}
++	}
++	if a.Threshold != s.memberThreshold || auth.Threshold != s.memberThreshold || validSignatures < s.memberThreshold ||
++		computed != a.AuthorizationHash || auth.EpochID != a.EpochID || auth.EphemeralIssuerPublicKey != a.PublicKey || !a.ExpiresAt.Equal(auth.ExpiresAt) {
++		return auth, errors.New("epoch authorization invalid or revoked")
++	}
++	if err := recovery.ValidateAuthorization(auth, now); err != nil {
++		return auth, errors.New("epoch authorization invalid or revoked: " + err.Error())
++	}
++	return auth, nil
++}
++
++func activeStatus(status, revocation string) bool {
++	return (status == "ACTIVE" || status == "DEGRADED") && revocation == "NONE"
++}
++
++// observe updates the ledger's own record of active recoveries from a
++// coordinator report. A record is created only from a quorum-verified active
++// authorization. It is removed early only by an explicit report that the same
++// epoch (same signed authorization) is no longer active, or that a reset ended
++// it; an unreachable coordinator, a missing epoch or a different epoch does
++// not remove it. Records also lapse at their signed expiry.
++func (s *Server) observe(a epochState, status int, now time.Time) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for id, r := range s.recoveries {
++		if !now.Before(r.expiresAt) {
++			delete(s.recoveries, id)
++		}
++	}
++	switch status {
++	case 200:
++		if auth, err := s.quorumAuthorization(a, now); err == nil && activeStatus(a.Status, a.RevocationState) {
++			s.recoveries[auth.EpochID] = recoveryRecord{authorizationHash: a.AuthorizationHash, expiresAt: auth.ExpiresAt, workloads: append([]string(nil), auth.AuthorizedWorkloads...), resources: append([]string(nil), auth.AuthorizedResources...)}
++			return
++		}
++		if r, ok := s.recoveries[a.EpochID]; ok && r.authorizationHash == a.AuthorizationHash && !activeStatus(a.Status, a.RevocationState) && a.Status != "AUTHORIZED" {
++			delete(s.recoveries, a.EpochID)
++		}
++	case 404:
++		if a.EndedEpochID != "" {
++			delete(s.recoveries, a.EndedEpochID)
++		}
++	}
++}
++
++// coveredByRecovery reports whether an active recovery known to the ledger
++// covers this resource for this workload.
++func (s *Server) coveredByRecovery(resource, workload string, now time.Time) (string, bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for id, r := range s.recoveries {
++		if now.Before(r.expiresAt) && has(r.resources, resource) && has(r.workloads, workload) {
++			return id, true
++		}
++	}
++	return "", false
++}
++
++// normalIdentityAllowed applies F5: a normal-IAM credential may not be used
++// for a resource and workload that a quorum-authorized recovery currently
++// covers, however and whenever the credential was issued.
++func (s *Server) normalIdentityAllowed(workload string) error {
++	a, status, err := s.fetchEpochState()
++	now := s.now()
++	if err == nil {
++		s.observe(a, status, now)
++	}
++	if epoch, covered := s.coveredByRecovery(ledgerResource, workload, now); covered {
++		return errors.New("normal identity suspended: active recovery " + epoch + " covers this resource")
++	}
++	return nil
++}
+--- a/apps/ledger/server.go
++++ b/apps/ledger/server.go
+@@ -8,11 +8,12 @@
+ 	"errors"
+ 	"github.com/phoenixmesh/phoenixmesh/internal/httpx"
+ 	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
+-	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/identity"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/membership"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/recovery"
+ 	"net/http"
+ 	"strings"
++	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -27,6 +28,11 @@
+ 	memberKeys      map[string]ed25519.PublicKey
+ 	memberThreshold int
+ 	normalPublic    ed25519.PublicKey
++	// mu guards recoveries: active recoveries this ledger has itself verified
++	// as quorum-signed (see recovery.go). now is the ledger's clock.
++	mu         sync.Mutex
++	recoveries map[string]recoveryRecord
++	now        func() time.Time
+ }
+ 
+ type Config struct {
+@@ -45,7 +51,7 @@
+ 			pub = configs[0].NormalPublic
+ 		}
+ 	}
+-	s := &Server{Coordinator: coord, client: &http.Client{Timeout: 3 * time.Second}, memberKeys: keys, memberThreshold: 3, normalPublic: pub}
++	s := &Server{Coordinator: coord, client: &http.Client{Timeout: 3 * time.Second}, memberKeys: keys, memberThreshold: recovery.RequiredThreshold, normalPublic: pub, recoveries: map[string]recoveryRecord{}, now: time.Now}
+ 	if databaseURL != "" {
+ 		s.db, _ = sql.Open("pgx", databaseURL)
+ 	}
+@@ -73,58 +79,47 @@
+ 		return hint, err
+ 	}
+ 	if hint.EpochID == "" {
+-		claims, err := identity.Verify(token, s.normalPublic, "ledger-service", time.Now())
++		claims, err := identity.Verify(token, s.normalPublic, ledgerResource, s.now())
+ 		if err != nil {
+ 			return claims, err
+ 		}
+ 		if claims.Iss != "https://normal-iam.local" || claims.Sub != "spiffe://phoenix.local/normal/payment-api" || claims.WorkloadID != "payment-api" || claims.IssuerKeyID != "normal-iam-1" {
+ 			return claims, errors.New("normal identity context invalid")
+ 		}
++		// F5: a valid normal-IAM token does not bypass an active recovery
++		// that covers this resource and workload, regardless of when it was
++		// issued.
++		if err := s.normalIdentityAllowed(claims.WorkloadID); err != nil {
++			return claims, err
++		}
+ 		return claims, nil
+ 	}
+-	resp, err := s.client.Get(s.Coordinator + "/api/epoch/authorization")
++	a, status, err := s.fetchEpochState()
+ 	if err != nil {
+ 		return hint, err
+ 	}
+-	defer resp.Body.Close()
+-	if resp.StatusCode != 200 {
++	if status != 200 {
+ 		return hint, errors.New("recovery epoch unavailable")
+ 	}
+-	var a struct {
+-		EpochID           string                    `json:"epoch_id"`
+-		Status            string                    `json:"status"`
+-		PublicKey         string                    `json:"public_key"`
+-		RevocationState   string                    `json:"revocation_state"`
+-		ExpiresAt         time.Time                 `json:"expires_at"`
+-		Threshold         int                       `json:"threshold"`
+-		Signatures        map[string]string         `json:"signatures"`
+-		AuthorizationHash string                    `json:"authorization_hash"`
+-		Authorization     domain.EpochAuthorization `json:"authorization"`
+-	}
+-	if err = json.NewDecoder(resp.Body).Decode(&a); err != nil {
++	now := s.now()
++	s.observe(a, status, now)
++	// Token-independent checks (quorum, structure, 10-minute lifetime,
++	// expiry, canonical trust snapshot), then this ledger's own scope and the
++	// binding of the token to the signed epoch and capsule.
++	auth, err := s.quorumAuthorization(a, now)
++	if err != nil {
+ 		return hint, err
+ 	}
+-	authBytes, _ := json.Marshal(a.Authorization)
+-	computed := phoenixcrypto.Hash(authBytes)
+-	validSignatures := 0
+-	for id, sig := range a.Signatures {
+-		if pub, ok := s.memberKeys[id]; ok && phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainEpochVote, computed, sig) {
+-			validSignatures++
+-		}
+-	}
+-	auth := a.Authorization
+-	now := time.Now()
+-	if a.Threshold != s.memberThreshold || auth.Threshold != s.memberThreshold || validSignatures < s.memberThreshold ||
+-		a.EpochID != hint.EpochID || a.Status != "ACTIVE" || a.RevocationState != "NONE" || !now.Before(auth.ExpiresAt) || !a.ExpiresAt.Equal(auth.ExpiresAt) || auth.CreatedAt.After(now) || !auth.ExpiresAt.After(auth.CreatedAt) ||
+-		computed != a.AuthorizationHash || auth.EpochID != a.EpochID || auth.IncidentID != hint.IncidentID || auth.IncidentID == "" || auth.EphemeralIssuerPublicKey != a.PublicKey || auth.TrustSnapshotHash != hint.CapsuleHash ||
+-		!has(auth.AuthorizedWorkloads, hint.WorkloadID) || !has(auth.AuthorizedResources, "ledger-service") || auth.MaximumCredentialTTL <= 0 || auth.MaximumCredentialTTL > 120 {
++	if a.EpochID != hint.EpochID || a.Status != "ACTIVE" || a.RevocationState != "NONE" ||
++		auth.IncidentID != hint.IncidentID || auth.TrustSnapshotHash != hint.CapsuleHash ||
++		!has(auth.AuthorizedWorkloads, hint.WorkloadID) || !has(auth.AuthorizedResources, ledgerResource) {
+ 		return hint, errors.New("epoch authorization invalid or revoked")
+ 	}
+ 	pub, err := phoenixcrypto.DecodePublic(a.PublicKey)
+ 	if err != nil {
+ 		return hint, err
+ 	}
+-	claims, err := identity.Verify(token, pub, "ledger-service", now)
++	claims, err := identity.Verify(token, pub, ledgerResource, now)
+ 	if err != nil {
+ 		return claims, err
+ 	}
+--- a/apps/ledger/server_test.go
++++ b/apps/ledger/server_test.go
+@@ -13,17 +13,18 @@
+ )
+ 
+ func TestLedgerIndependentlyEnforcesSignedAuthorization(t *testing.T) {
+-	for _, test := range []string{"valid", "zero outer threshold", "lower signed threshold", "two signatures", "extended outer expiry", "expired signed authorization", "wrong incident", "long token", "token after epoch", "wrong issuer", "excess permission", "future issued", "unknown signer", "witness signatures", "legacy raw signatures", "two votes and one witness"} {
++	for _, test := range []string{"valid", "zero outer threshold", "lower signed threshold", "two signatures", "extended outer expiry", "expired signed authorization", "wrong incident", "long token", "token after epoch", "wrong issuer", "excess permission", "future issued", "unknown signer", "witness signatures", "legacy raw signatures", "two votes and one witness", "lifetime exactly 10 minutes", "lifetime over 10 minutes", "missing trust snapshot", "non-canonical trust snapshot", "trust snapshot mismatch", "non-canonical epoch id"} {
+ 		t.Run(test, func(t *testing.T) {
+ 			now := time.Now().UTC().Truncate(time.Second)
+ 			pub, private, _ := phoenixcrypto.NewKey()
++			snapshot := phoenixcrypto.Hash([]byte("capsule-1"))
+ 			members := map[string]ed25519.PublicKey{}
+ 			privates := map[string]ed25519.PrivateKey{}
+ 			for _, id := range []string{"a", "b", "c"} {
+ 				members[id], privates[id], _ = phoenixcrypto.NewKey()
+ 			}
+-			auth := domain.EpochAuthorization{EpochID: "epoch-1", IncidentID: "incident-1", CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 30, TrustSnapshotHash: "capsule-1", EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
+-			claims := identity.Claims{Iss: "spiffe://phoenix.local/recovery/epoch-1", Sub: "spiffe://phoenix.local/recovery/epoch-1/payment-api", Aud: "ledger-service", Iat: now.Unix(), Nbf: now.Unix(), Exp: now.Add(20 * time.Second).Unix(), JTI: "token-1", EpochID: "epoch-1", IncidentID: "incident-1", WorkloadID: "payment-api", CapsuleHash: "capsule-1", Permissions: []string{"ledger:write"}, IssuerKeyID: "epoch-epoch-1"}
++			auth := domain.EpochAuthorization{EpochID: "PHX-EPOCH001", IncidentID: "INC-EPOCH001", CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 30, TrustSnapshotHash: snapshot, EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++			claims := identity.Claims{Iss: "spiffe://phoenix.local/recovery/PHX-EPOCH001", Sub: "spiffe://phoenix.local/recovery/PHX-EPOCH001/payment-api", Aud: "ledger-service", Iat: now.Unix(), Nbf: now.Unix(), Exp: now.Add(20 * time.Second).Unix(), JTI: "token-1", EpochID: "PHX-EPOCH001", IncidentID: "INC-EPOCH001", WorkloadID: "payment-api", CapsuleHash: snapshot, Permissions: []string{"ledger:write"}, IssuerKeyID: "epoch-PHX-EPOCH001"}
+ 			threshold := 3
+ 			outerExpiry := auth.ExpiresAt
+ 			switch test {
+@@ -47,6 +48,27 @@
+ 				claims.Iss = "other"
+ 			case "excess permission":
+ 				claims.Permissions = []string{"ledger:write", "iam:admin"}
++			case "lifetime exactly 10 minutes":
++				auth.ExpiresAt = auth.CreatedAt.Add(10 * time.Minute)
++				outerExpiry = auth.ExpiresAt
++			case "lifetime over 10 minutes":
++				// Signed by the full quorum, but longer than any epoch may live.
++				auth.ExpiresAt = auth.CreatedAt.Add(10*time.Minute + time.Second)
++				outerExpiry = auth.ExpiresAt
++			case "missing trust snapshot":
++				auth.TrustSnapshotHash = ""
++				claims.CapsuleHash = ""
++			case "non-canonical trust snapshot":
++				auth.TrustSnapshotHash = "capsule-1"
++				claims.CapsuleHash = "capsule-1"
++			case "trust snapshot mismatch":
++				claims.CapsuleHash = phoenixcrypto.Hash([]byte("some other capsule"))
++			case "non-canonical epoch id":
++				auth.EpochID = "epoch-1"
++				claims.EpochID = "epoch-1"
++				claims.Iss = "spiffe://phoenix.local/recovery/epoch-1"
++				claims.Sub = claims.Iss + "/payment-api"
++				claims.IssuerKeyID = "epoch-epoch-1"
+ 			case "future issued":
+ 				claims.Iat = now.Add(time.Minute).Unix()
+ 			}
+@@ -88,10 +110,11 @@
+ 				t.Fatal(err)
+ 			}
+ 			_, err = ledger.verify(token)
+-			if test == "valid" && err != nil {
++			valid := test == "valid" || test == "lifetime exactly 10 minutes"
++			if valid && err != nil {
+ 				t.Fatal(err)
+ 			}
+-			if test != "valid" && err == nil {
++			if !valid && err == nil {
+ 				t.Fatal("invalid authorization accepted")
+ 			}
+ 		})
+--- /dev/null
++++ b/phoenix/coordinator/capsule_trust.go
+@@ -0,0 +1,132 @@
++package coordinator
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net/http"
++	"sort"
++	"time"
++
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++)
++
++// Capsule trust states. KNOWN_GOOD requires at least Threshold witness
++// signatures from peers that are trusted now, not merely when they signed.
++const (
++	capsuleKnownGood         = "KNOWN_GOOD"
++	capsuleWitnessQuorumLost = "WITNESS_QUORUM_LOST"
++)
++
++func peerTrusted(p domain.Peer, member bool) bool {
++	return member && p.Status != domain.PeerQuarantined && p.Status != domain.PeerRevoked
++}
++
++// recomputeCapsuleTrustLocked re-evaluates the capsule against current peer
++// trust. A witness whose peer is now quarantined, revoked or no longer a
++// member is struck from the capsule: its historical signature is valid but no
++// longer counts, and it is not silently counted again if the peer is later
++// cleared (the peer must sign afresh). The capsule is KNOWN_GOOD only while
++// the remaining trusted witnesses meet the threshold. Every change is audited.
++func (s *State) recomputeCapsuleTrustLocked() {
++	kept := s.capsule.Witnesses[:0:0]
++	for _, w := range s.capsule.Witnesses {
++		_, member := s.memberKeys[w.PeerID]
++		p := s.peers[w.PeerID]
++		if peerTrusted(p, member) {
++			kept = append(kept, w)
++			continue
++		}
++		s.append("CAPSULE_WITNESS_INVALIDATED", w.PeerID, map[string]any{"capsule_hash": s.capsule.Hash, "peer_status": string(p.Status), "reason": "witness peer no longer trusted"})
++	}
++	s.capsule.Witnesses = kept
++	trusted := len(kept)
++	switch {
++	case trusted < s.cfg.Threshold && s.capsule.Status == capsuleKnownGood:
++		s.capsule.Status = capsuleWitnessQuorumLost
++		s.append("CAPSULE_TRUST_INVALIDATED", "trust-policy", map[string]any{"capsule_hash": s.capsule.Hash, "trusted_witnesses": trusted, "threshold": s.cfg.Threshold})
++	case trusted >= s.cfg.Threshold && s.capsule.Status != capsuleKnownGood:
++		event := "CAPSULE_TRUSTED"
++		if s.capsule.Status == capsuleWitnessQuorumLost {
++			event = "CAPSULE_REWITNESSED"
++		}
++		s.capsule.Status = capsuleKnownGood
++		s.append(event, "quorum", map[string]any{"capsule_hash": s.capsule.Hash, "witnesses": trusted, "witness_peers": witnessIDs(kept)})
++	}
++}
++
++func witnessIDs(ws []domain.WitnessSignature) []string {
++	ids := make([]string, 0, len(ws))
++	for _, w := range ws {
++		ids = append(ids, w.PeerID)
++	}
++	sort.Strings(ids)
++	return ids
++}
++
++// collectWitnessesOnce asks every currently trusted peer that has not yet
++// witnessed the capsule to witness it, until the trusted-witness threshold is
++// met. It is the only path that establishes or re-establishes KNOWN_GOOD.
++// Network calls run without the lock; each result is re-checked under it.
++func (s *State) collectWitnessesOnce(ctx context.Context) {
++	s.mu.Lock()
++	s.recomputeCapsuleTrustLocked()
++	if len(s.capsule.Witnesses) >= s.cfg.Threshold {
++		s.mu.Unlock()
++		return
++	}
++	snapshot := s.capsule
++	snapshot.Witnesses = nil
++	witnessed := map[string]bool{}
++	for _, w := range s.capsule.Witnesses {
++		witnessed[w.PeerID] = true
++	}
++	targets := map[string]string{}
++	for id, url := range s.cfg.PeerURLs {
++		_, member := s.memberKeys[id]
++		if !witnessed[id] && peerTrusted(s.peers[id], member) {
++			targets[id] = url
++		}
++	}
++	s.mu.Unlock()
++	body, _ := json.Marshal(map[string]any{"capsule": snapshot})
++	for id, url := range targets {
++		if ctx.Err() != nil {
++			return
++		}
++		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/internal/witness", bytes.NewReader(body))
++		req.Header.Set("Content-Type", "application/json")
++		resp, err := s.client.Do(req)
++		if err != nil {
++			continue
++		}
++		var out struct {
++			PeerID      string `json:"peer_id"`
++			CapsuleHash string `json:"capsule_hash"`
++			Signature   string `json:"signature"`
++		}
++		err = json.NewDecoder(resp.Body).Decode(&out)
++		resp.Body.Close()
++		// The peer reports the hash it computed itself; it must equal ours.
++		if err != nil || resp.StatusCode != 200 || out.PeerID != id || out.CapsuleHash != snapshot.Hash || !s.witnessSignatureValid(id, snapshot.Hash, out.Signature) {
++			continue
++		}
++		s.mu.Lock()
++		_, member := s.memberKeys[id]
++		if s.capsule.Hash == snapshot.Hash && peerTrusted(s.peers[id], member) && !hasWitness(s.capsule.Witnesses, id) {
++			s.capsule.Witnesses = append(s.capsule.Witnesses, domain.WitnessSignature{PeerID: id, Signature: out.Signature, WitnessedAt: time.Now().UTC()})
++			s.append("CAPSULE_WITNESSED", id, map[string]any{"capsule_hash": snapshot.Hash})
++			s.recomputeCapsuleTrustLocked()
++		}
++		s.mu.Unlock()
++	}
++}
++
++func hasWitness(ws []domain.WitnessSignature, id string) bool {
++	for _, w := range ws {
++		if w.PeerID == id {
++			return true
++		}
++	}
++	return false
++}
+--- /dev/null
++++ b/phoenix/coordinator/capsule_trust_test.go
+@@ -0,0 +1,285 @@
++package coordinator
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/phoenixmesh/phoenixmesh/phoenix/audit"
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/peer"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/protocol"
++)
++
++// witnessGate fails a peer's /internal/witness while blocked, so tests can
++// choose exactly which peers witness, without touching any other endpoint.
++type witnessGate struct{ blocked atomic.Bool }
++
++func (g *witnessGate) wrap(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/internal/witness" && g.blocked.Load() {
++			http.Error(w, "witness unavailable", http.StatusServiceUnavailable)
++			return
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++type trustFixture struct {
++	s     *State
++	coord *httptest.Server
++	gates map[string]*witnessGate
++	hooks map[string]*hookedPeer
++}
++
++// newTrustFixture starts five real peers (each behind a witness gate and a
++// vote hook) and a coordinator whose peers are all verified by signed
++// heartbeats. Peers listed in blocked cannot witness until unblocked.
++func newTrustFixture(t *testing.T, blocked ...string) *trustFixture {
++	t.Helper()
++	f := &trustFixture{gates: map[string]*witnessGate{}, hooks: map[string]*hookedPeer{}}
++	urls := map[string]string{}
++	for id, seed := range testSeeds {
++		g, h := &witnessGate{}, &hookedPeer{}
++		ts := httptest.NewServer(g.wrap(h.wrap(peer.New(id, "http://unused", seed).Handler())))
++		t.Cleanup(ts.Close)
++		f.gates[id], f.hooks[id], urls[id] = g, h, ts.URL
++	}
++	for _, id := range blocked {
++		f.gates[id].blocked.Store(true)
++	}
++	stub := okServer(t)
++	f.s = New(Config{PeerURLs: urls, Threshold: 3, EpochTTL: time.Minute, CredentialTTL: 30 * time.Second, IAMURL: stub.URL, PaymentURL: stub.URL})
++	f.coord = httptest.NewServer(f.s.Handler())
++	t.Cleanup(f.coord.Close)
++	f.heartbeat(t)
++	return f
++}
++
++func (f *trustFixture) heartbeat(t *testing.T) {
++	t.Helper()
++	for id, seed := range testSeeds {
++		priv, _ := phoenixcrypto.PrivateFromSeed(seed)
++		m, _ := protocol.New("PEER_HEARTBEAT", id, "", "", uint64(time.Now().UnixNano()), map[string]string{"integrity": "OK"}, priv, time.Now())
++		if status, body := postJSON(t, f.coord.URL+"/internal/peer-message", m); status != 200 && status != 403 {
++			t.Fatalf("heartbeat %s: %d %s", id, status, body)
++		}
++	}
++}
++
++func (f *trustFixture) collect() { f.s.collectWitnessesOnce(context.Background()) }
++
++func (f *trustFixture) capsule() (string, []string) {
++	f.s.mu.RLock()
++	defer f.s.mu.RUnlock()
++	return f.s.capsule.Status, witnessIDs(f.s.capsule.Witnesses)
++}
++
++func (f *trustFixture) quarantine(id string) {
++	f.s.mu.Lock()
++	f.s.applyEvidenceLocked(TrustEvidence{PeerID: id, Verdict: "EQUIVOCATION", Reason: "test"})
++	f.s.mu.Unlock()
++}
++
++func (f *trustFixture) revoke(id string) {
++	f.s.mu.Lock()
++	p := f.s.peers[id]
++	p.Status = domain.PeerRevoked
++	f.s.peers[id] = p
++	f.s.mu.Unlock()
++}
++
++func (f *trustFixture) assertCapsule(t *testing.T, wantStatus string, wantWitnesses ...string) {
++	t.Helper()
++	status, ids := f.capsule()
++	if status != wantStatus || strings.Join(ids, ",") != strings.Join(wantWitnesses, ",") {
++		t.Fatalf("capsule %s %v, want %s %v", status, ids, wantStatus, wantWitnesses)
++	}
++}
++
++func (f *trustFixture) events(kind string) []domain.AuditEvent { return eventsOf(f.s, kind) }
++
++// F6: KNOWN_GOOD tracks witnesses that are trusted now. A quarantined or
++// revoked witness stops counting; losing the threshold invalidates the
++// capsule; only fresh signatures from currently trusted peers restore it.
++func TestCapsuleTrustFollowsCurrentWitnessTrust(t *testing.T) {
++	f := newTrustFixture(t, "peer-5")
++	f.collect()
++	f.assertCapsule(t, capsuleKnownGood, "peer-1", "peer-2", "peer-3", "peer-4")
++	if n := len(f.events("CAPSULE_TRUSTED")); n != 1 {
++		t.Fatalf("CAPSULE_TRUSTED recorded %d times", n)
++	}
++
++	// One witness quarantined: three trusted witnesses remain, still KNOWN_GOOD.
++	f.quarantine("peer-1")
++	f.assertCapsule(t, capsuleKnownGood, "peer-2", "peer-3", "peer-4")
++	inv := f.events("CAPSULE_WITNESS_INVALIDATED")
++	if len(inv) != 1 || inv[0].Actor != "peer-1" || inv[0].Payload["peer_status"] != string(domain.PeerQuarantined) {
++		t.Fatalf("witness invalidation not audited: %+v", inv)
++	}
++	if n := len(f.events("CAPSULE_TRUST_INVALIDATED")); n != 0 {
++		t.Fatal("capsule invalidated while threshold still met")
++	}
++
++	// A revoked witness does not count either: two remain, KNOWN_GOOD is lost
++	// at the next point of use, and recovery cannot be declared.
++	f.revoke("peer-2")
++	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != http.StatusConflict || !strings.Contains(string(body), "not known-good") {
++		t.Fatalf("declare with two trusted witnesses: %d %s", status, body)
++	}
++	f.assertCapsule(t, capsuleWitnessQuorumLost, "peer-3", "peer-4")
++	lost := f.events("CAPSULE_TRUST_INVALIDATED")
++	if len(lost) != 1 || lost[0].Payload["trusted_witnesses"] != 2 {
++		t.Fatalf("trust invalidation not audited: %+v", lost)
++	}
++	if inv = f.events("CAPSULE_WITNESS_INVALIDATED"); len(inv) != 2 || inv[1].Actor != "peer-2" || inv[1].Payload["peer_status"] != string(domain.PeerRevoked) {
++		t.Fatalf("revoked witness invalidation not audited: %+v", inv)
++	}
++	f.s.mu.RLock()
++	noEpoch := f.s.epoch == nil
++	f.s.mu.RUnlock()
++	if !noEpoch {
++		t.Fatal("epoch declared on an invalidated capsule")
++	}
++
++	// Re-witnessing: quarantined and revoked peers are never asked. With
++	// peer-5 still unable to witness, the capsule stays invalid.
++	f.collect()
++	f.assertCapsule(t, capsuleWitnessQuorumLost, "peer-3", "peer-4")
++	if n := len(f.events("CAPSULE_REWITNESSED")); n != 0 {
++		t.Fatal("capsule restored without enough trusted witnesses")
++	}
++	// Once a third currently trusted peer signs, KNOWN_GOOD is restored.
++	f.gates["peer-5"].blocked.Store(false)
++	f.collect()
++	f.assertCapsule(t, capsuleKnownGood, "peer-3", "peer-4", "peer-5")
++	re := f.events("CAPSULE_REWITNESSED")
++	if len(re) != 1 || re[0].Payload["witnesses"] != 3 {
++		t.Fatalf("re-witnessing not audited: %+v", re)
++	}
++	if ids, _ := re[0].Payload["witness_peers"].([]string); strings.Join(ids, ",") != "peer-3,peer-4,peer-5" {
++		t.Fatalf("re-witness peers %v", re[0].Payload["witness_peers"])
++	}
++	if err := audit.Verify(f.s.chain.Events(), f.s.auditPublic); err != nil {
++		t.Fatal(err)
++	}
++	// Recovery can proceed again.
++	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
++		t.Fatalf("declare after re-witnessing: %d %s", status, body)
++	}
++}
++
++// F6: an explicit demo reset clears quarantine but does not revive struck
++// witness signatures; the capsule stays invalid until fresh signatures arrive.
++func TestResetDoesNotRestoreInvalidatedCapsule(t *testing.T) {
++	t.Setenv("PHOENIX_LAB", "true")
++	f := newTrustFixture(t, "peer-4", "peer-5")
++	f.collect()
++	f.assertCapsule(t, capsuleKnownGood, "peer-1", "peer-2", "peer-3")
++	f.quarantine("peer-1")
++	f.assertCapsule(t, capsuleWitnessQuorumLost, "peer-2", "peer-3")
++
++	if status, body := postJSON(t, f.coord.URL+"/api/actions/reset", nil); status != 200 {
++		t.Fatalf("reset: %d %s", status, body)
++	}
++	if got := peerStatus(f.s, "peer-1"); got != domain.PeerOffline {
++		t.Fatalf("reset left peer-1 %s", got)
++	}
++	// Quarantine is cleared, but peer-1's old signature is not counted again.
++	f.assertCapsule(t, capsuleWitnessQuorumLost, "peer-2", "peer-3")
++	resets := f.events("DEMO_RESET")
++	if len(resets) != 1 || resets[0].Payload["capsule_status"] != capsuleWitnessQuorumLost || resets[0].Payload["capsule_trusted_witnesses"] != 2 {
++		t.Fatalf("reset audit does not reflect capsule state: %+v", resets)
++	}
++	if n := len(f.events("CAPSULE_REWITNESSED")) + len(f.events("CAPSULE_TRUSTED")); n != 1 {
++		t.Fatalf("reset restored capsule trust (%d trust events)", n)
++	}
++	// Explicit re-witnessing after reset: peer-1 must sign afresh.
++	witnessedBefore := len(f.events("CAPSULE_WITNESSED"))
++	f.collect()
++	f.assertCapsule(t, capsuleKnownGood, "peer-1", "peer-2", "peer-3")
++	if n := len(f.events("CAPSULE_WITNESSED")) - witnessedBefore; n != 1 {
++		t.Fatalf("expected one fresh witness signature after reset, got %d", n)
++	}
++	if n := len(f.events("CAPSULE_REWITNESSED")); n != 1 {
++		t.Fatalf("CAPSULE_REWITNESSED recorded %d times", n)
++	}
++}
++
++// F6: recovery does not proceed on a capsule that loses its trusted-witness
++// threshold, whether the loss happens during voting or after activation.
++func TestInvalidatedCapsuleStopsRecovery(t *testing.T) {
++	t.Run("loss while a vote is in flight", func(t *testing.T) {
++		f := newTrustFixture(t, "peer-4", "peer-5")
++		f.collect()
++		if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
++			t.Fatalf("declare: %d %s", status, body)
++		}
++		for _, id := range []string{"peer-1", "peer-2"} {
++			if status, body := postJSON(t, f.coord.URL+"/api/recovery/vote/"+id, nil); status != 200 {
++				t.Fatalf("vote %s: %d %s", id, status, body)
++			}
++		}
++		// While peer-3's vote is in flight, a witness is revoked.
++		f.hooks["peer-3"].setAfterSign(func() { f.revoke("peer-1") })
++		if status, body := postJSON(t, f.coord.URL+"/api/recovery/vote/peer-3", nil); status != http.StatusConflict || !strings.Contains(string(body), "known-good") {
++			t.Fatalf("vote on invalidated capsule: %d %s", status, body)
++		}
++		f.s.mu.RLock()
++		st, votes := f.s.epoch.Status, f.s.collector.Count()
++		f.s.mu.RUnlock()
++		if st != domain.EpochVoting || votes != 2 || len(f.events("EPOCH_AUTHORIZED")) != 0 {
++			t.Fatalf("epoch advanced on invalidated capsule: %s with %d votes", st, votes)
++		}
++		// Further votes are refused before any peer is asked to sign.
++		if status, _ := postJSON(t, f.coord.URL+"/api/recovery/vote/peer-2", nil); status != http.StatusConflict {
++			t.Fatalf("vote status %d, want 409", status)
++		}
++	})
++	t.Run("loss after activation blocks credentials", func(t *testing.T) {
++		f := newTrustFixture(t, "peer-4", "peer-5")
++		f.collect()
++		if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
++			t.Fatalf("declare: %d %s", status, body)
++		}
++		for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++			if status, body := postJSON(t, f.coord.URL+"/api/recovery/vote/"+id, nil); status != 200 {
++				t.Fatalf("vote %s: %d %s", id, status, body)
++			}
++		}
++		if status, body := postJSON(t, f.coord.URL+"/api/credentials", validCredentialRequest); status != 200 {
++			t.Fatalf("control credential: %d %s", status, body)
++		}
++		f.revoke("peer-3")
++		if status, _ := postJSON(t, f.coord.URL+"/api/credentials", validCredentialRequest); status != http.StatusForbidden {
++			t.Fatalf("credential on invalidated capsule: status %d, want 403", status)
++		}
++		if n := len(f.events("CAPSULE_TRUST_INVALIDATED")); n != 1 {
++			t.Fatalf("CAPSULE_TRUST_INVALIDATED recorded %d times", n)
++		}
++	})
++}
++
++// F2 (coordinator side): the coordinator will not propose an epoch longer
++// than the 10-minute maximum, so it never asks peers to sign one.
++func TestCoordinatorRefusesOverlongEpochTTL(t *testing.T) {
++	f := newTrustFixture(t)
++	f.collect()
++	f.s.mu.Lock()
++	f.s.cfg.EpochTTL = 10*time.Minute + time.Second
++	f.s.mu.Unlock()
++	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != http.StatusConflict || !strings.Contains(string(body), "epoch TTL") {
++		t.Fatalf("overlong TTL declare: %d %s", status, body)
++	}
++	f.s.mu.Lock()
++	f.s.cfg.EpochTTL = 10 * time.Minute
++	f.s.mu.Unlock()
++	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
++		t.Fatalf("10-minute TTL declare: %d %s", status, body)
++	}
++}
+--- a/phoenix/coordinator/epoch_lifecycle_test.go
++++ b/phoenix/coordinator/epoch_lifecycle_test.go
+@@ -1,6 +1,7 @@
+ package coordinator
+ 
+ import (
++	"context"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"sync"
+@@ -92,15 +93,27 @@
+ 			t.Fatalf("heartbeat %s: %d %s", id, status, body)
+ 		}
+ 	}
+-	f.s.mu.Lock()
+-	f.s.capsule.Status = "KNOWN_GOOD"
+-	f.s.mu.Unlock()
++	witnessCapsule(t, f.s)
+ 	if status, body := postJSON(t, f.coord.URL+"/api/recovery/declare", nil); status != 201 {
+ 		t.Fatalf("declare: %d %s", status, body)
+ 	}
+ 	return f
+ }
+ 
++// witnessCapsule establishes KNOWN_GOOD the real way: every reachable,
++// trusted peer receives the capsule, hashes and policy-checks it, and signs a
++// capsule-witness signature that the coordinator verifies. Peers must have
++// witnessed the capsule before they will vote for an authorization over it.
++func witnessCapsule(t *testing.T, s *State) {
++	t.Helper()
++	s.collectWitnessesOnce(context.Background())
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.capsule.Status != capsuleKnownGood {
++		t.Fatalf("capsule not known-good after witnessing: %s with %d witnesses", s.capsule.Status, len(s.capsule.Witnesses))
++	}
++}
++
+ func (f *voteFixture) vote(t *testing.T, id string) (int, []byte) {
+ 	t.Helper()
+ 	return postJSON(t, f.coord.URL+"/api/recovery/vote/"+id, nil)
+--- a/phoenix/coordinator/quarantine_test.go
++++ b/phoenix/coordinator/quarantine_test.go
+@@ -71,6 +71,7 @@
+ 		}
+ 	}
+ 	// An active epoch with an issuer key, so the reset path has state to clear.
++	witnessCapsule(t, s)
+ 	if status, body := postJSON(t, coord.URL+"/api/recovery/declare", nil); status != 201 {
+ 		t.Fatalf("declare: %d %s", status, body)
+ 	}
+--- a/phoenix/coordinator/server.go
++++ b/phoenix/coordinator/server.go
+@@ -63,6 +63,9 @@
+ 	trust             map[string]TrustEvidence
+ 	automation        Automation
+ 	analyst           AnalystReport
++	// endedEpochID names the last epoch discarded by an explicit demo reset,
++	// so resource services can lift protections tied to that specific epoch.
++	endedEpochID string
+ 	// now is the clock for epoch lifecycle decisions (expiry, transitions,
+ 	// credential lifetimes). It is time.Now outside tests. Peer liveness and
+ 	// message replay windows deliberately keep using the wall clock.
+@@ -380,6 +383,8 @@
+ 	return nil
+ }
+ 
++// bootstrapWitnesses periodically (re-)establishes the capsule's trusted
++// witness threshold. See collectWitnessesOnce in capsule_trust.go.
+ func (s *State) bootstrapWitnesses(ctx context.Context) {
+ 	tick := time.NewTicker(2 * time.Second)
+ 	defer tick.Stop()
+@@ -388,55 +393,7 @@
+ 		case <-ctx.Done():
+ 			return
+ 		case <-tick.C:
+-			s.mu.RLock()
+-			done := len(s.capsule.Witnesses) >= s.cfg.Threshold
+-			h := s.capsule.Hash
+-			s.mu.RUnlock()
+-			if done {
+-				continue
+-			}
+-			for id, url := range s.cfg.PeerURLs {
+-				if ctx.Err() != nil {
+-					return
+-				}
+-				b, _ := json.Marshal(map[string]string{"capsule_hash": h})
+-				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/internal/witness", bytes.NewReader(b))
+-				req.Header.Set("Content-Type", "application/json")
+-				resp, err := s.client.Do(req)
+-				if err != nil {
+-					continue
+-				}
+-				var out struct {
+-					PeerID      string `json:"peer_id"`
+-					CapsuleHash string `json:"capsule_hash"`
+-					Signature   string `json:"signature"`
+-				}
+-				err = json.NewDecoder(resp.Body).Decode(&out)
+-				resp.Body.Close()
+-				if err != nil || resp.StatusCode != 200 || out.PeerID != id || out.CapsuleHash != h || !s.witnessSignatureValid(id, h, out.Signature) {
+-					continue
+-				}
+-				s.mu.Lock()
+-				if p := s.peers[id]; p.Status == domain.PeerQuarantined || p.Status == domain.PeerRevoked {
+-					s.mu.Unlock()
+-					continue
+-				}
+-				exists := false
+-				for _, v := range s.capsule.Witnesses {
+-					if v.PeerID == id {
+-						exists = true
+-					}
+-				}
+-				if !exists {
+-					s.capsule.Witnesses = append(s.capsule.Witnesses, domain.WitnessSignature{PeerID: id, Signature: out.Signature, WitnessedAt: time.Now().UTC()})
+-					s.append("CAPSULE_WITNESSED", id, map[string]any{"capsule_hash": h})
+-				}
+-				if len(s.capsule.Witnesses) >= s.cfg.Threshold && s.capsule.Status != "KNOWN_GOOD" {
+-					s.capsule.Status = "KNOWN_GOOD"
+-					s.append("CAPSULE_TRUSTED", "quorum", map[string]any{"witnesses": len(s.capsule.Witnesses)})
+-				}
+-				s.mu.Unlock()
+-			}
++			s.collectWitnessesOnce(ctx)
+ 		}
+ 	}
+ }
+@@ -477,6 +434,15 @@
+ 	if s.epoch != nil && recovery.Usable(s.epoch, now) {
+ 		return errors.New("active epoch already exists")
+ 	}
++	if s.cfg.EpochTTL <= 0 || s.cfg.EpochTTL > recovery.MaxEpochLifetime {
++		return fmt.Errorf("configured epoch TTL must be positive and at most %s", recovery.MaxEpochLifetime)
++	}
++	// Recovery may only be anchored to a capsule that is known-good now,
++	// counting only witnesses whose peers are still trusted.
++	s.recomputeCapsuleTrustLocked()
++	if s.capsule.Status != capsuleKnownGood {
++		return errors.New("trust capsule is not known-good: insufficient trusted witnesses")
++	}
+ 	pub, priv, err := phoenixcrypto.NewKey()
+ 	if err != nil {
+ 		return err
+@@ -519,12 +485,16 @@
+ 	p := s.peers[id]
+ 	url, known := s.cfg.PeerURLs[id]
+ 	now := s.now()
++	capsuleUsable := s.capsule.Status == capsuleKnownGood && s.capsule.Hash == authorization.TrustSnapshotHash
+ 	s.mu.RUnlock()
+ 	// Refuse before contacting the peer: an expired or burned epoch must not
+ 	// even solicit signatures, whatever its status field says.
+ 	if err := recovery.AcceptingVotes(e, now); err != nil {
+ 		return 409, err
+ 	}
++	if !capsuleUsable {
++		return 409, errors.New("trust capsule for this authorization is not known-good")
++	}
+ 	if !known {
+ 		return 403, errors.New("unknown peer cannot vote")
+ 	}
+@@ -570,6 +540,11 @@
+ 		s.append("RECOVERY_VOTE_REJECTED", id, map[string]any{"reason": err.Error()})
+ 		return 409, err
+ 	}
++	s.recomputeCapsuleTrustLocked()
++	if s.capsule.Status != capsuleKnownGood || s.capsule.Hash != s.authorization.TrustSnapshotHash {
++		s.append("RECOVERY_VOTE_REJECTED", id, map[string]any{"reason": "trust capsule no longer known-good"})
++		return 409, errors.New("trust capsule for this authorization is no longer known-good")
++	}
+ 	if s.peers[id].Status != domain.PeerVerified || time.Since(s.peers[id].LastHeartbeat) >= 8*time.Second {
+ 		return 409, errors.New("peer eligibility changed during vote")
+ 	}
+@@ -659,7 +634,8 @@
+ 		httpx.Error(w, 403, errors.New("no usable recovery epoch"))
+ 		return
+ 	}
+-	if s.capsule.Status != "KNOWN_GOOD" || req.WorkloadID != s.capsule.WorkloadID || req.ImageDigest != s.capsule.ImageDigest || req.ConfigHash != s.capsule.ConfigHash {
++	s.recomputeCapsuleTrustLocked()
++	if s.capsule.Status != capsuleKnownGood || req.WorkloadID != s.capsule.WorkloadID || req.ImageDigest != s.capsule.ImageDigest || req.ConfigHash != s.capsule.ConfigHash {
+ 		s.currentStep = 10
+ 		s.append("ATTESTATION_FAILED", req.WorkloadID, map[string]any{"expected_image": s.capsule.ImageDigest, "actual_image": req.ImageDigest, "reason": "known-good evidence mismatch"})
+ 		httpx.Error(w, 403, errors.New("workload attestation mismatch"))
+@@ -742,7 +718,7 @@
+ 	defer s.mu.Unlock()
+ 	s.refreshLocked()
+ 	if s.epoch == nil {
+-		httpx.Error(w, 404, errors.New("no epoch"))
++		httpx.JSON(w, 404, map[string]any{"ok": false, "error": "no epoch", "ended_epoch_id": s.endedEpochID})
+ 		return
+ 	}
+ 	httpx.JSON(w, 200, map[string]any{"epoch_id": s.epoch.EpochID, "status": s.epoch.Status, "public_key": s.epoch.EphemeralIssuerPublicKey, "expires_at": s.epoch.ExpiresAt, "threshold": s.epoch.Threshold, "signatures": s.epoch.AuthorizationSignatures, "revocation_state": s.epoch.RevocationState, "authorization_hash": s.authorizationHash, "authorization": s.authorization})
+@@ -890,6 +866,9 @@
+ 			}
+ 		}
+ 		s.mu.Lock()
++		if s.epoch != nil {
++			s.endedEpochID = s.epoch.EpochID
++		}
+ 		s.epoch = nil
+ 		s.collector = nil
+ 		s.authorization = domain.EpochAuthorization{}
+@@ -899,6 +878,10 @@
+ 		s.applicationStatus = "ONLINE"
+ 		s.securityLevel = "SECURE"
+ 		s.currentStep = 1
++		// Strike witnesses from quarantined or revoked peers before their status
++		// is cleared, so clearing quarantine never revives an old witness
++		// signature. Those peers must witness afresh to count again.
++		s.recomputeCapsuleTrustLocked()
+ 		// This explicit demo reset is the only path that clears quarantine or
+ 		// revocation. Each cleared peer is recorded before its status changes.
+ 		cleared := []string{}
+@@ -924,7 +907,7 @@
+ 		s.automation.LastSwitch = time.Time{}
+ 		s.automation.Reason = ""
+ 		s.refreshLocked()
+-		s.append("DEMO_RESET", "demo-operator", map[string]any{"state": "healthy", "quarantine_cleared": cleared})
++		s.append("DEMO_RESET", "demo-operator", map[string]any{"state": "healthy", "quarantine_cleared": cleared, "capsule_status": s.capsule.Status, "capsule_trusted_witnesses": len(s.capsule.Witnesses)})
+ 		s.mu.Unlock()
+ 	default:
+ 		httpx.Error(w, 404, errors.New("unknown adversarial action"))
+--- a/phoenix/coordinator/server_test.go
++++ b/phoenix/coordinator/server_test.go
+@@ -54,9 +54,7 @@
+ 			t.Fatalf("heartbeat %s: %d %s", id, status, body)
+ 		}
+ 	}
+-	s.mu.Lock()
+-	s.capsule.Status = "KNOWN_GOOD"
+-	s.mu.Unlock()
++	witnessCapsule(t, s)
+ 	status, body := postJSON(t, coord.URL+"/api/recovery/declare", nil)
+ 	if status != 201 {
+ 		t.Fatalf("declare: %d %s", status, body)
+--- a/phoenix/coordinator/signature_domain_test.go
++++ b/phoenix/coordinator/signature_domain_test.go
+@@ -12,22 +12,45 @@
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/quorum"
+ )
+ 
+-// witnessFromPeer calls a real peer's /internal/witness endpoint for hash.
+-func witnessFromPeer(t *testing.T, s *State, id, hash string) string {
++// witnessFromPeer has a real peer witness the coordinator's capsule through
++// its /internal/witness endpoint. The peer computes the hash itself.
++func witnessFromPeer(t *testing.T, s *State, id string) string {
+ 	t.Helper()
+-	status, body := postJSON(t, s.cfg.PeerURLs[id]+"/internal/witness", map[string]string{"capsule_hash": hash})
++	s.mu.RLock()
++	c := s.capsule
++	s.mu.RUnlock()
++	status, body := postJSON(t, s.cfg.PeerURLs[id]+"/internal/witness", map[string]any{"capsule": c})
+ 	if status != 200 {
+ 		t.Fatalf("witness %s: %d %s", id, status, body)
+ 	}
+ 	var out struct {
+-		PeerID, CapsuleHash, Signature string
++		PeerID      string `json:"peer_id"`
++		CapsuleHash string `json:"capsule_hash"`
++		Signature   string `json:"signature"`
+ 	}
+ 	if err := json.Unmarshal(body, &out); err != nil {
+ 		t.Fatal(err)
+ 	}
++	if out.CapsuleHash != c.Hash {
++		t.Fatalf("peer computed capsule hash %s, coordinator has %s", out.CapsuleHash, c.Hash)
++	}
+ 	return out.Signature
+ }
+ 
++// witnessDomainSignature is a capsule-witness-domain signature over an
++// arbitrary hash with a peer's demo key. The witness endpoint no longer signs
++// hashes it did not compute, so this models a witness signature that already
++// exists for some hash, to show it can never stand in for a vote.
++func witnessDomainSignature(t *testing.T, id, hash string) string {
++	t.Helper()
++	priv, _ := phoenixcrypto.PrivateFromSeed(testSeeds[id])
++	sig, err := phoenixcrypto.SignDomain(priv, phoenixcrypto.DomainCapsuleWitness, hash)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return sig
++}
++
+ // Coordinator witness collection accepts only witness-domain signatures by
+ // the registered key for that peer.
+ func TestCoordinatorWitnessVerificationIsDomainSeparated(t *testing.T) {
+@@ -36,7 +59,7 @@
+ 	priv1, _ := phoenixcrypto.PrivateFromSeed(testSeeds["peer-1"])
+ 	priv2, _ := phoenixcrypto.PrivateFromSeed(testSeeds["peer-2"])
+ 
+-	if !f.s.witnessSignatureValid("peer-1", h, witnessFromPeer(t, f.s, "peer-1", h)) {
++	if !f.s.witnessSignatureValid("peer-1", h, witnessFromPeer(t, f.s, "peer-1")) {
+ 		t.Fatal("real peer capsule witness rejected")
+ 	}
+ 	vote, err := phoenixcrypto.SignDomain(priv1, phoenixcrypto.DomainEpochVote, h)
+@@ -50,7 +73,7 @@
+ 		"legacy raw signature":  {"peer-1", phoenixcrypto.Sign(priv1, []byte(h))},
+ 		"another member's key":  {"peer-1", otherMember},
+ 		"other capsule hash":    {"peer-1", tampered},
+-		"unregistered peer":     {"peer-6", witnessFromPeer(t, f.s, "peer-1", h)},
++		"unregistered peer":     {"peer-6", witnessFromPeer(t, f.s, "peer-1")},
+ 	} {
+ 		if f.s.witnessSignatureValid(tc.id, h, tc.sig) {
+ 			t.Fatalf("%s accepted as a capsule witness", name)
+@@ -58,20 +81,26 @@
+ 	}
+ }
+ 
+-// End to end: an authorization carrying witness signatures for the exact
+-// authorization hash, obtained from the real peers' witness endpoint, is
+-// refused by the coordinator's collector and by the independent ledger. The
+-// same flow with genuine votes still succeeds.
++// End to end: an authorization carrying capsule-witness signatures for the
++// exact authorization hash is refused by the coordinator's collector and by
++// the independent ledger, and the peers' witness endpoint will not even
++// produce such a signature. The same flow with genuine votes still succeeds.
+ func TestWitnessSignaturesCannotAuthorizeRecovery(t *testing.T) {
+ 	f := newVoteFixture(t)
+ 	f.s.mu.RLock()
+ 	authHash := f.s.authorizationHash
+ 	f.s.mu.RUnlock()
+ 
++	// Peer boundary: the witness endpoint refuses to sign a bare hash.
++	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
++		if status, _ := postJSON(t, f.s.cfg.PeerURLs[id]+"/internal/witness", map[string]string{"capsule_hash": authHash}); status != http.StatusBadRequest {
++			t.Fatalf("%s witness endpoint accepted a bare hash: %d", id, status)
++		}
++	}
+ 	// Collector boundary.
+ 	c := quorum.New(3, f.s.memberKeys)
+ 	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
+-		if err := c.Add(quorum.Vote{PeerID: id, AuthorizationHash: authHash, Signature: witnessFromPeer(t, f.s, id, authHash)}, authHash); err == nil {
++		if err := c.Add(quorum.Vote{PeerID: id, AuthorizationHash: authHash, Signature: witnessDomainSignature(t, id, authHash)}, authHash); err == nil {
+ 			t.Fatalf("witness signature from %s accepted as a vote", id)
+ 		}
+ 	}
+@@ -106,7 +135,7 @@
+ 	// over the same authorization hash. Everything else is unchanged.
+ 	witnesses := map[string]string{}
+ 	for _, id := range []string{"peer-1", "peer-2", "peer-3"} {
+-		witnesses[id] = witnessFromPeer(t, f.s, id, authHash)
++		witnesses[id] = witnessDomainSignature(t, id, authHash)
+ 	}
+ 	f.s.mu.Lock()
+ 	genuine := f.s.epoch.AuthorizationSignatures
+--- a/phoenix/coordinator/trust.go
++++ b/phoenix/coordinator/trust.go
+@@ -136,6 +136,10 @@
+ 	if old != p.Status && e.Verdict != "EQUIVOCATION" {
+ 		s.append("PEER_TRUST_CHANGED", p.ID, map[string]any{"from": old, "to": p.Status, "reason": e.Reason})
+ 	}
++	if p.Status == domain.PeerQuarantined {
++		// A quarantined witness stops counting toward the capsule immediately.
++		s.recomputeCapsuleTrustLocked()
++	}
+ }
+ 
+ func (s *State) selectSignersLocked() {
+@@ -190,7 +194,8 @@
+ 
+ func (s *State) autoRecover(ctx context.Context) {
+ 	s.mu.Lock()
+-	if !s.automation.Enabled || s.iamStatus != "COMPROMISED" || s.capsule.Status != "KNOWN_GOOD" || s.activePeersLocked() < s.cfg.Threshold {
++	s.recomputeCapsuleTrustLocked()
++	if !s.automation.Enabled || s.iamStatus != "COMPROMISED" || s.capsule.Status != capsuleKnownGood || s.activePeersLocked() < s.cfg.Threshold {
+ 		s.mu.Unlock()
+ 		return
+ 	}
+--- a/phoenix/coordinator/trust_test.go
++++ b/phoenix/coordinator/trust_test.go
+@@ -48,7 +48,7 @@
+ 		s.applyEvidenceLocked(s.probePeer(ctx, id, url))
+ 	}
+ 	s.selectSignersLocked()
+-	s.capsule.Status = "KNOWN_GOOD"
++	witnessCapsule(t, s)
+ 	s.iamStatus = "COMPROMISED"
+ 	s.autoRecover(ctx)
+ 	if s.epoch == nil || s.epoch.Status != domain.EpochActive {
+--- a/phoenix/crypto/domain.go
++++ b/phoenix/crypto/domain.go
+@@ -60,6 +60,10 @@
+ 	return Verify(pub, msg, sig)
+ }
+ 
++// IsCanonicalHash reports whether h is a SHA-256 digest in the canonical form
++// produced by Hash: 64 lowercase hex characters.
++func IsCanonicalHash(h string) bool { return isCanonicalHash(h) }
++
+ func isCanonicalHash(h string) bool {
+ 	if len(h) != 64 {
+ 		return false
+--- /dev/null
++++ b/phoenix/peer/authorization.go
+@@ -0,0 +1,72 @@
++package peer
++
++import (
++	"errors"
++	"net/http"
++	"time"
++
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/recovery"
++)
++
++// Bounds on the peer's in-memory recovery state. Witnessed capsules change
++// rarely; vote records expire with their (at most 10-minute) authorizations.
++const (
++	maxWitnessedCapsules = 16
++	maxVoteRecords       = 256
++)
++
++// voteRecord remembers which authorization this peer signed for an epoch, so
++// the coordinator cannot obtain a second, different authorization under the
++// same epoch identifier.
++type voteRecord struct {
++	authorizationHash string
++	expiresAt         time.Time
++}
++
++// rememberWitnessedLocked records a capsule this peer has itself hashed,
++// policy-checked and signed as a witness. Only these capsules can later be
++// named as the trust snapshot of an authorization this peer votes for.
++func (s *Server) rememberWitnessedLocked(hash string, c domain.TrustCapsule) {
++	if _, ok := s.witnessed[hash]; ok {
++		return
++	}
++	if len(s.witnessedOrder) >= maxWitnessedCapsules {
++		oldest := s.witnessedOrder[0]
++		s.witnessedOrder = s.witnessedOrder[1:]
++		delete(s.witnessed, oldest)
++	}
++	c.Witnesses, c.Status, c.Hash = nil, "", hash
++	s.witnessed[hash] = c
++	s.witnessedOrder = append(s.witnessedOrder, hash)
++}
++
++// authorizeVoteLocked performs every peer-side check that depends on this
++// peer's own state. The caller has already verified the authorization hash
++// and recovery.ValidateAuthorization. It returns an HTTP status and error;
++// on success the vote is recorded and may be signed.
++func (s *Server) authorizeVoteLocked(a domain.EpochAuthorization, hash string, now time.Time) (int, error) {
++	trusted, ok := s.witnessed[a.TrustSnapshotHash]
++	if !ok {
++		return http.StatusConflict, errors.New("trust snapshot was not witnessed by this peer")
++	}
++	if err := recovery.ValidateAuthorizationScope(a, trusted); err != nil {
++		return http.StatusBadRequest, err
++	}
++	for epoch, r := range s.votes {
++		if !now.Before(r.expiresAt) {
++			delete(s.votes, epoch)
++		}
++	}
++	if prior, ok := s.votes[a.EpochID]; ok {
++		if prior.authorizationHash != hash {
++			return http.StatusConflict, errors.New("peer already voted for a different authorization in this epoch")
++		}
++		return http.StatusOK, nil
++	}
++	if len(s.votes) >= maxVoteRecords {
++		return http.StatusServiceUnavailable, errors.New("peer vote record capacity reached")
++	}
++	s.votes[a.EpochID] = voteRecord{authorizationHash: hash, expiresAt: a.ExpiresAt}
++	return http.StatusOK, nil
++}
+--- /dev/null
++++ b/phoenix/peer/authorization_test.go
+@@ -0,0 +1,161 @@
++package peer
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/phoenixmesh/phoenixmesh/phoenix/capsule"
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++)
++
++// Demo seed for peer-2 (matches membership.Demo; demo-only key material).
++const testPeer2Seed = "017E1LFgoFXPaBlBvJi7uJ324Orp_kIXJpD6z1395Ms"
++
++func signVote(t *testing.T, url string, a domain.EpochAuthorization, hash string) (int, []byte) {
++	t.Helper()
++	return postPeer(t, url+"/internal/sign-vote", map[string]any{"authorization_hash": hash, "authorization": a})
++}
++
++// newWitnessedPeer starts peer-1 and has it witness the demo capsule.
++func newWitnessedPeer(t *testing.T) (*Server, string, string) {
++	t.Helper()
++	p := New("peer-1", "http://unused", testPeer1Seed)
++	ts := httptest.NewServer(p.Handler())
++	t.Cleanup(ts.Close)
++	w := witness(t, ts.URL, testCapsule())
++	return p, ts.URL, w.CapsuleHash
++}
++
++// F2: every independent peer check must hold before a vote is signed.
++func TestPeerRejectsAuthorizationsOutsideItsTrustedSnapshot(t *testing.T) {
++	_, url, snapshot := newWitnessedPeer(t)
++
++	// Control: an in-scope authorization over the witnessed capsule.
++	good, goodHash := testAuthorization(snapshot, "GOOD0001")
++	if status, body := signVote(t, url, good, goodHash); status != 200 {
++		t.Fatalf("valid authorization refused: %d %s", status, body)
++	}
++
++	otherCapsule := testCapsule()
++	otherCapsule.ConfigHash = "sha256:payment-config-v2"
++	otherHash, _ := capsule.Hash(otherCapsule)
++	// A capsule only another peer witnessed: peer-2 signs it, peer-1 never saw it.
++	ts2 := httptest.NewServer(New("peer-2", "http://unused", testPeer2Seed).Handler())
++	t.Cleanup(ts2.Close)
++	if w := witness(t, ts2.URL, otherCapsule); w.CapsuleHash != otherHash {
++		t.Fatal("peer-2 hash mismatch")
++	}
++
++	cases := []struct {
++		name   string
++		mutate func(*domain.EpochAuthorization)
++		want   int
++	}{
++		{"resource outside capsule", func(a *domain.EpochAuthorization) { a.AuthorizedResources = []string{"iam-service"} }, http.StatusBadRequest},
++		{"extra resource", func(a *domain.EpochAuthorization) { a.AuthorizedResources = []string{"ledger-service", "iam-service"} }, http.StatusBadRequest},
++		{"foreign workload", func(a *domain.EpochAuthorization) { a.AuthorizedWorkloads = []string{"other-api"} }, http.StatusBadRequest},
++		{"credential TTL above capsule", func(a *domain.EpochAuthorization) { a.MaximumCredentialTTL = 61 }, http.StatusBadRequest},
++		{"snapshot never witnessed", func(a *domain.EpochAuthorization) {
++			a.TrustSnapshotHash = phoenixcrypto.Hash([]byte("unknown capsule"))
++		}, http.StatusConflict},
++		{"snapshot witnessed only by another peer", func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = otherHash }, http.StatusConflict},
++		{"missing snapshot", func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = "" }, http.StatusBadRequest},
++		{"non-canonical snapshot", func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = "capsule-1" }, http.StatusBadRequest},
++		{"lifetime over 10 minutes", func(a *domain.EpochAuthorization) { a.ExpiresAt = a.CreatedAt.Add(10*time.Minute + time.Second) }, http.StatusBadRequest},
++		{"expired", func(a *domain.EpochAuthorization) {
++			a.CreatedAt, a.ExpiresAt = time.Now().Add(-2*time.Minute), time.Now().Add(-time.Second)
++		}, http.StatusBadRequest},
++		{"created in the future", func(a *domain.EpochAuthorization) { a.CreatedAt = time.Now().Add(time.Minute) }, http.StatusBadRequest},
++		{"threshold 2", func(a *domain.EpochAuthorization) { a.Threshold = 2 }, http.StatusBadRequest},
++		{"non-canonical epoch id", func(a *domain.EpochAuthorization) { a.EpochID = "epoch-1" }, http.StatusBadRequest},
++		{"invalid issuer key", func(a *domain.EpochAuthorization) { a.EphemeralIssuerPublicKey = "x" }, http.StatusBadRequest},
++	}
++	for i, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			a, _ := testAuthorization(snapshot, "CASE000"+string(rune('A'+i)))
++			tc.mutate(&a)
++			status, body := signVote(t, url, a, hashAuthorization(a))
++			if status != tc.want {
++				t.Fatalf("status %d %s, want %d", status, body, tc.want)
++			}
++		})
++	}
++
++	// Exactly 10 minutes is allowed.
++	exact, _ := testAuthorization(snapshot, "EXACT001")
++	exact.ExpiresAt = exact.CreatedAt.Add(10 * time.Minute)
++	if status, body := signVote(t, url, exact, hashAuthorization(exact)); status != 200 {
++		t.Fatalf("exactly 10-minute epoch refused: %d %s", status, body)
++	}
++	// A hash that does not match the authorization.
++	if status, _ := signVote(t, url, good, phoenixcrypto.Hash([]byte("other"))); status != http.StatusBadRequest {
++		t.Fatalf("mismatched authorization hash status %d", status)
++	}
++}
++
++// F2: once a peer has voted for an epoch, it will not sign a different
++// authorization under the same epoch identifier. Repeating the same request
++// is idempotent.
++func TestPeerBindsOneAuthorizationPerEpoch(t *testing.T) {
++	p, url, snapshot := newWitnessedPeer(t)
++	first, firstHash := testAuthorization(snapshot, "BIND0001")
++	if status, body := signVote(t, url, first, firstHash); status != 200 {
++		t.Fatalf("first vote: %d %s", status, body)
++	}
++	if status, body := signVote(t, url, first, firstHash); status != 200 {
++		t.Fatalf("repeated identical request refused: %d %s", status, body)
++	}
++	// Same epoch, different content (a fresh issuer key, then a longer TTL
++	// window): both refused.
++	swapped, _ := testAuthorization(snapshot, "BIND0001")
++	if status, _ := signVote(t, url, swapped, hashAuthorization(swapped)); status != http.StatusConflict {
++		t.Fatalf("second authorization for the same epoch: status %d, want 409", status)
++	}
++	widened := first
++	widened.ExpiresAt = widened.ExpiresAt.Add(time.Minute)
++	if status, _ := signVote(t, url, widened, hashAuthorization(widened)); status != http.StatusConflict {
++		t.Fatalf("widened authorization for the same epoch: status %d, want 409", status)
++	}
++	// The last signed vote is still for the first authorization.
++	p.mu.Lock()
++	last := p.lastVote
++	p.mu.Unlock()
++	var payload struct {
++		AuthorizationHash string `json:"authorization_hash"`
++	}
++	if err := json.Unmarshal(last.Payload, &payload); err != nil || payload.AuthorizationHash != firstHash {
++		t.Fatalf("a refused authorization was signed: %+v", payload)
++	}
++}
++
++// F2: a peer witnesses only capsules inside the recovery policy, and it
++// computes the capsule hash itself.
++func TestPeerWitnessesOnlyPolicyCompliantCapsules(t *testing.T) {
++	ts := httptest.NewServer(New("peer-1", "http://unused", testPeer1Seed).Handler())
++	t.Cleanup(ts.Close)
++	for name, mutate := range map[string]func(*domain.TrustCapsule){
++		"escalated action":       func(c *domain.TrustCapsule) { c.AllowedActions = []string{"ledger:write", "iam:admin"} },
++		"foreign resource":       func(c *domain.TrustCapsule) { c.AllowedResources = []string{"iam-service"} },
++		"foreign workload":       func(c *domain.TrustCapsule) { c.WorkloadID = "other-api" },
++		"emergency TTL too long": func(c *domain.TrustCapsule) { c.MaximumEmergencyTTL = 3600 },
++		"missing image digest":   func(c *domain.TrustCapsule) { c.ImageDigest = "" },
++	} {
++		c := testCapsule()
++		mutate(&c)
++		if status, body := postPeer(t, ts.URL+"/internal/witness", map[string]any{"capsule": c}); status != http.StatusBadRequest {
++			t.Fatalf("%s: status %d %s, want 400", name, status, body)
++		}
++	}
++	// The reported hash is the peer's own; a coordinator-supplied hash field
++	// is ignored by the canonical hash.
++	c := testCapsule()
++	c.Hash = phoenixcrypto.Hash([]byte("forged"))
++	want, _ := capsule.Hash(testCapsule())
++	if w := witness(t, ts.URL, c); w.CapsuleHash != want {
++		t.Fatalf("peer reported %s, want its own computation %s", w.CapsuleHash, want)
++	}
++}
+--- a/phoenix/peer/server.go
++++ b/phoenix/peer/server.go
+@@ -7,10 +7,12 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"github.com/phoenixmesh/phoenixmesh/internal/httpx"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/capsule"
+ 	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/membership"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/protocol"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/recovery"
+ 	"log/slog"
+ 	"net/http"
+ 	"sync"
+@@ -29,6 +31,12 @@
+ 	lastVote        domain.SignedMessage
+ 	mesh            *Mesh
+ 	memberKeys      map[string]ed25519.PublicKey
++	// Capsules this peer hashed, policy-checked and witnessed itself, and the
++	// authorization it signed per epoch. Guarded by mu; see authorization.go.
++	witnessed      map[string]domain.TrustCapsule
++	witnessedOrder []string
++	votes          map[string]voteRecord
++	now            func() time.Time
+ }
+ 
+ func New(id, coordinator, privateSeed string, members ...map[string]ed25519.PublicKey) *Server {
+@@ -36,7 +44,7 @@
+ 	if err != nil {
+ 		panic("peer private seed configuration invalid")
+ 	}
+-	s := &Server{ID: id, Coordinator: coordinator, priv: priv, client: &http.Client{Timeout: 3 * time.Second}}
++	s := &Server{ID: id, Coordinator: coordinator, priv: priv, client: &http.Client{Timeout: 3 * time.Second}, witnessed: map[string]domain.TrustCapsule{}, votes: map[string]voteRecord{}, now: time.Now}
+ 	_, s.memberKeys = membership.Demo()
+ 	if len(members) > 0 && members[0] != nil {
+ 		s.memberKeys = members[0]
+@@ -121,17 +129,31 @@
+ 	}
+ 	authBytes, _ := json.Marshal(req.Authorization)
+ 	computed := phoenixcrypto.Hash(authBytes)
+-	if req.AuthorizationHash == "" || req.Authorization.EpochID == "" || req.Authorization.IncidentID == "" || computed != req.AuthorizationHash || req.Authorization.Threshold != 3 || req.Authorization.MaximumCredentialTTL <= 0 || req.Authorization.MaximumCredentialTTL > 120 || !time.Now().Before(req.Authorization.ExpiresAt) || !req.Authorization.CreatedAt.Before(req.Authorization.ExpiresAt) || req.Authorization.CreatedAt.After(time.Now()) {
+-		httpx.Error(w, 400, errors.New("complete recovery context required"))
++	if req.AuthorizationHash == "" || computed != req.AuthorizationHash {
++		httpx.Error(w, 400, errors.New("authorization hash does not match authorization"))
++		return
++	}
++	// Independent checks on this peer's own clock: structure, canonical
++	// fields, the 10-minute lifetime limit, credential TTL and expiry.
++	now := s.now()
++	if err := recovery.ValidateAuthorization(req.Authorization, now); err != nil {
++		httpx.Error(w, 400, err)
+ 		return
+ 	}
+ 	s.mu.Lock()
+-	off := s.offline
+-	s.mu.Unlock()
+-	if off {
++	if s.offline {
++		s.mu.Unlock()
+ 		httpx.Error(w, 503, errors.New("peer offline"))
+ 		return
+ 	}
++	// Binding to a capsule this peer witnessed, scope within that capsule, and
++	// one authorization per epoch. The vote is recorded before it is signed.
++	status, err := s.authorizeVoteLocked(req.Authorization, req.AuthorizationHash, now)
++	s.mu.Unlock()
++	if err != nil {
++		httpx.Error(w, status, err)
++		return
++	}
+ 	voteSignature, err := phoenixcrypto.SignDomain(s.priv, phoenixcrypto.DomainEpochVote, req.AuthorizationHash)
+ 	if err != nil {
+ 		httpx.Error(w, 400, err)
+@@ -149,15 +171,22 @@
+ 	httpx.JSON(w, 200, msg)
+ }
+ func (s *Server) witness(w http.ResponseWriter, r *http.Request) {
++	// The peer receives the full capsule and computes its hash itself, so it
++	// never signs a hash whose content it has not seen and policy-checked.
+ 	var req struct {
+-		CapsuleHash string `json:"capsule_hash"`
++		Capsule domain.TrustCapsule `json:"capsule"`
+ 	}
+ 	if err := httpx.Decode(r, &req); err != nil {
+ 		httpx.Error(w, 400, err)
+ 		return
+ 	}
+-	if req.CapsuleHash == "" {
+-		httpx.Error(w, 400, errors.New("capsule hash required"))
++	if err := recovery.ValidateCapsulePolicy(req.Capsule); err != nil {
++		httpx.Error(w, 400, err)
++		return
++	}
++	capsuleHash, err := capsule.Hash(req.Capsule)
++	if err != nil {
++		httpx.Error(w, 400, err)
+ 		return
+ 	}
+ 	s.mu.Lock()
+@@ -167,12 +196,15 @@
+ 		httpx.Error(w, 503, errors.New("peer offline"))
+ 		return
+ 	}
+-	signature, err := phoenixcrypto.SignDomain(s.priv, phoenixcrypto.DomainCapsuleWitness, req.CapsuleHash)
++	signature, err := phoenixcrypto.SignDomain(s.priv, phoenixcrypto.DomainCapsuleWitness, capsuleHash)
+ 	if err != nil {
+ 		httpx.Error(w, 400, err)
+ 		return
+ 	}
+-	httpx.JSON(w, 200, map[string]string{"peer_id": s.ID, "capsule_hash": req.CapsuleHash, "signature": signature})
++	s.mu.Lock()
++	s.rememberWitnessedLocked(capsuleHash, req.Capsule)
++	s.mu.Unlock()
++	httpx.JSON(w, 200, map[string]string{"peer_id": s.ID, "capsule_hash": capsuleHash, "signature": signature})
+ }
+ func (s *Server) Run(ctx context.Context, addr string, security ...*httpx.Security) error {
+ 	var transport *httpx.Security
+--- a/phoenix/peer/signing_test.go
++++ b/phoenix/peer/signing_test.go
+@@ -8,6 +8,7 @@
+ 	"testing"
+ 	"time"
+ 
++	"github.com/phoenixmesh/phoenixmesh/phoenix/capsule"
+ 	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
+ 	"github.com/phoenixmesh/phoenixmesh/phoenix/membership"
+@@ -29,12 +30,43 @@
+ 	return resp.StatusCode, out.Bytes()
+ }
+ 
+-func testAuthorization() (domain.EpochAuthorization, string) {
++// testCapsule mirrors the coordinator's demo capsule and satisfies the
++// recovery policy.
++func testCapsule() domain.TrustCapsule {
++	return domain.TrustCapsule{CapsuleID: "capsule-payment-v1", Version: 1, CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Environment: "demo", WorkloadID: "payment-api", ServiceName: "payment-api", ContainerImage: "phoenixmesh/payment-api:demo", ImageDigest: "sha256:demo-payment-v1", ConfigHash: "sha256:payment-config-v1", Dependencies: []string{"normal-iam", "ledger-service"}, AllowedResources: []string{"ledger-service"}, AllowedActions: []string{"ledger:write", "ledger:read"}, NormalIdentity: "spiffe://phoenix.local/normal/payment-api", RecoveryIdentity: "spiffe://phoenix.local/recovery/{epoch}/payment-api", PolicyBundleHash: phoenixcrypto.Hash([]byte("phoenix-demo-policy-v1")), RecoveryPriority: 1, MaximumEmergencyTTL: 60}
++}
++
++type witnessReply struct {
++	PeerID      string `json:"peer_id"`
++	CapsuleHash string `json:"capsule_hash"`
++	Signature   string `json:"signature"`
++}
++
++func witness(t *testing.T, url string, c domain.TrustCapsule) witnessReply {
++	t.Helper()
++	status, body := postPeer(t, url+"/internal/witness", map[string]any{"capsule": c})
++	if status != 200 {
++		t.Fatalf("witness: %d %s", status, body)
++	}
++	var w witnessReply
++	if err := json.Unmarshal(body, &w); err != nil {
++		t.Fatal(err)
++	}
++	return w
++}
++
++// testAuthorization is a canonical authorization over snapshot for epoch
++// "PHX-"+suffix / incident "INC-"+suffix (suffix: 8 characters).
++func testAuthorization(snapshot, suffix string) (domain.EpochAuthorization, string) {
+ 	now := time.Now().UTC()
+ 	pub, _, _ := phoenixcrypto.NewKey()
+-	a := domain.EpochAuthorization{EpochID: "PHX-TEST", IncidentID: "INC-TEST", CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 60, TrustSnapshotHash: phoenixcrypto.Hash([]byte("capsule")), EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++	a := domain.EpochAuthorization{EpochID: "PHX-" + suffix, IncidentID: "INC-" + suffix, CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 60, TrustSnapshotHash: snapshot, EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++	return a, hashAuthorization(a)
++}
++
++func hashAuthorization(a domain.EpochAuthorization) string {
+ 	b, _ := json.Marshal(a)
+-	return a, phoenixcrypto.Hash(b)
++	return phoenixcrypto.Hash(b)
+ }
+ 
+ func TestPeerSignaturesAreDomainSeparated(t *testing.T) {
+@@ -43,15 +75,13 @@
+ 	ts := httptest.NewServer(New("peer-1", "http://unused", testPeer1Seed).Handler())
+ 	defer ts.Close()
+ 
+-	// Capsule witness endpoint: witness domain only.
+-	capsuleHash := phoenixcrypto.Hash([]byte("capsule"))
+-	status, body := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": capsuleHash})
+-	if status != 200 {
+-		t.Fatalf("witness: %d %s", status, body)
+-	}
+-	var w struct{ Signature string }
+-	if err := json.Unmarshal(body, &w); err != nil {
+-		t.Fatal(err)
++	// Capsule witness endpoint: the peer hashes the capsule itself and signs
++	// in the witness domain only.
++	c := testCapsule()
++	capsuleHash, _ := capsule.Hash(c)
++	w := witness(t, ts.URL, c)
++	if w.CapsuleHash != capsuleHash {
++		t.Fatalf("peer reported hash %s, want %s", w.CapsuleHash, capsuleHash)
+ 	}
+ 	if !phoenixcrypto.VerifyDomain(pub, phoenixcrypto.DomainCapsuleWitness, capsuleHash, w.Signature) {
+ 		t.Fatal("witness endpoint signature does not verify as a capsule witness")
+@@ -64,8 +94,8 @@
+ 	}
+ 
+ 	// Sign-vote endpoint: vote domain only.
+-	authorization, authHash := testAuthorization()
+-	status, body = postPeer(t, ts.URL+"/internal/sign-vote", map[string]any{"authorization_hash": authHash, "authorization": authorization})
++	authorization, authHash := testAuthorization(capsuleHash, "TEST0001")
++	status, body := postPeer(t, ts.URL+"/internal/sign-vote", map[string]any{"authorization_hash": authHash, "authorization": authorization})
+ 	if status != 200 {
+ 		t.Fatalf("sign-vote: %d %s", status, body)
+ 	}
+@@ -91,29 +121,29 @@
+ 	}
+ }
+ 
+-// The F1 attack: submit an authorization hash to the witness endpoint, which
+-// performs none of sign-vote's checks. The returned signature must not be
+-// usable as a recovery vote for that authorization.
++// The F1 attack: get a recovery vote out of the witness endpoint, which does
++// none of sign-vote's checks. The endpoint no longer accepts a bare hash at
++// all, and a capsule witness signature never verifies as a vote.
+ func TestWitnessEndpointCannotMintRecoveryVotes(t *testing.T) {
+ 	_, keys := membership.Demo()
+ 	ts := httptest.NewServer(New("peer-1", "http://unused", testPeer1Seed).Handler())
+ 	defer ts.Close()
+-	_, authHash := testAuthorization()
+-	status, body := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": authHash})
+-	if status != 200 {
+-		t.Fatalf("witness: %d %s", status, body)
++	capsuleHash, _ := capsule.Hash(testCapsule())
++	_, authHash := testAuthorization(capsuleHash, "TEST0002")
++	for _, bad := range []any{
++		map[string]string{"capsule_hash": authHash},
++		map[string]string{"capsule_hash": "phoenixmesh/v1/epoch-vote\n" + authHash},
++		map[string]any{"capsule": domain.TrustCapsule{}},
++	} {
++		if status, _ := postPeer(t, ts.URL+"/internal/witness", bad); status != http.StatusBadRequest {
++			t.Fatalf("witness of %v returned %d, want 400", bad, status)
++		}
+ 	}
+-	var w struct{ Signature string }
+-	if err := json.Unmarshal(body, &w); err != nil {
+-		t.Fatal(err)
++	w := witness(t, ts.URL, testCapsule())
++	if phoenixcrypto.VerifyDomain(keys["peer-1"], phoenixcrypto.DomainEpochVote, w.CapsuleHash, w.Signature) {
++		t.Fatal("capsule witness signature verifies as a recovery vote")
+ 	}
+ 	if phoenixcrypto.VerifyDomain(keys["peer-1"], phoenixcrypto.DomainEpochVote, authHash, w.Signature) {
+-		t.Fatal("witness endpoint minted a valid recovery vote")
+-	}
+-	// Non-canonical input is refused rather than signed.
+-	for _, bad := range []string{"not-a-hash", "phoenixmesh/v1/epoch-vote\n" + authHash} {
+-		if status, _ := postPeer(t, ts.URL+"/internal/witness", map[string]string{"capsule_hash": bad}); status != http.StatusBadRequest {
+-			t.Fatalf("witness of %q returned %d, want 400", bad, status)
+-		}
++		t.Fatal("capsule witness signature verifies as a vote for the authorization")
+ 	}
+ }
+--- /dev/null
++++ b/phoenix/recovery/policy.go
+@@ -0,0 +1,147 @@
++package recovery
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++)
++
++// Recovery policy limits shared by every component that authorizes or relies
++// on a recovery epoch: the coordinator that proposes it, each peer that votes
++// for it, and the ledger that accepts its credentials. These values are the
++// ones the project already enforces elsewhere (3-of-5 quorum in settings and
++// the ledger, a 120 s credential ceiling in the ledger and peer, the
++// payment-api / ledger-service / ledger:* scope in policy/workload.rego and
++// apps/ledger), plus the approved 10-minute maximum epoch lifetime.
++const (
++	RequiredThreshold       = 3
++	MaxEpochLifetime        = 10 * time.Minute
++	MaxCredentialTTLSeconds = 120
++)
++
++var (
++	policyWorkloads = map[string]bool{"payment-api": true}
++	policyResources = map[string]bool{"ledger-service": true}
++	policyActions   = map[string]bool{"ledger:read": true, "ledger:write": true}
++)
++
++// ValidateAuthorization performs the structural, canonical-field and lifetime
++// checks on a signed epoch authorization that do not depend on who is
++// checking. Peers apply it before voting; the ledger applies it before
++// trusting a quorum-signed authorization. now is the checker's own clock.
++func ValidateAuthorization(a domain.EpochAuthorization, now time.Time) error {
++	if !canonicalID(a.EpochID, "PHX-") || !canonicalID(a.IncidentID, "INC-") {
++		return errors.New("authorization epoch or incident identifier is not canonical")
++	}
++	if a.Threshold != RequiredThreshold {
++		return fmt.Errorf("authorization threshold must be %d", RequiredThreshold)
++	}
++	if a.CreatedAt.IsZero() || a.ExpiresAt.IsZero() || !a.CreatedAt.Before(a.ExpiresAt) {
++		return errors.New("authorization validity window is malformed")
++	}
++	if a.ExpiresAt.Sub(a.CreatedAt) > MaxEpochLifetime {
++		return fmt.Errorf("authorization lifetime exceeds maximum of %s", MaxEpochLifetime)
++	}
++	if a.CreatedAt.After(now) {
++		return errors.New("authorization created in the future")
++	}
++	if !now.Before(a.ExpiresAt) {
++		return errors.New("authorization expired")
++	}
++	if a.MaximumCredentialTTL <= 0 || a.MaximumCredentialTTL > MaxCredentialTTLSeconds {
++		return errors.New("authorization credential TTL outside policy")
++	}
++	if !distinctNonEmpty(a.AuthorizedWorkloads) || !distinctNonEmpty(a.AuthorizedResources) {
++		return errors.New("authorization scope lists must be non-empty and distinct")
++	}
++	if !phoenixcrypto.IsCanonicalHash(a.TrustSnapshotHash) {
++		return errors.New("authorization trust snapshot hash missing or not canonical")
++	}
++	if _, err := phoenixcrypto.DecodePublic(a.EphemeralIssuerPublicKey); err != nil {
++		return errors.New("authorization issuer key invalid")
++	}
++	return nil
++}
++
++// ValidateCapsulePolicy checks that a Trust Capsule stays inside the recovery
++// policy. A peer refuses to witness a capsule that fails it.
++func ValidateCapsulePolicy(c domain.TrustCapsule) error {
++	if c.CapsuleID == "" || c.Version < 1 || c.ImageDigest == "" || c.ConfigHash == "" {
++		return errors.New("capsule identity, version, image digest and config hash are required")
++	}
++	if !policyWorkloads[c.WorkloadID] {
++		return errors.New("capsule workload outside recovery policy")
++	}
++	if !distinctNonEmpty(c.AllowedResources) || !distinctNonEmpty(c.AllowedActions) {
++		return errors.New("capsule resources and actions must be non-empty and distinct")
++	}
++	for _, r := range c.AllowedResources {
++		if !policyResources[r] {
++			return fmt.Errorf("capsule resource %q outside recovery policy", r)
++		}
++	}
++	for _, a := range c.AllowedActions {
++		if !policyActions[a] {
++			return fmt.Errorf("capsule action %q outside recovery policy", a)
++		}
++	}
++	if c.MaximumEmergencyTTL <= 0 || c.MaximumEmergencyTTL > MaxCredentialTTLSeconds {
++		return errors.New("capsule emergency TTL outside recovery policy")
++	}
++	return nil
++}
++
++// ValidateAuthorizationScope binds an authorization to a capsule the checker
++// already trusts: exactly that capsule's workload, resources drawn only from
++// it, and a credential TTL no longer than it allows. The caller must have
++// established that a.TrustSnapshotHash is that capsule's hash.
++func ValidateAuthorizationScope(a domain.EpochAuthorization, c domain.TrustCapsule) error {
++	if len(a.AuthorizedWorkloads) != 1 || a.AuthorizedWorkloads[0] != c.WorkloadID {
++		return errors.New("authorized workloads do not match the trusted capsule")
++	}
++	allowed := map[string]bool{}
++	for _, r := range c.AllowedResources {
++		allowed[r] = true
++	}
++	for _, r := range a.AuthorizedResources {
++		if !allowed[r] {
++			return fmt.Errorf("authorized resource %q not allowed by the trusted capsule", r)
++		}
++	}
++	if a.MaximumCredentialTTL > c.MaximumEmergencyTTL {
++		return errors.New("authorized credential TTL exceeds the trusted capsule's emergency TTL")
++	}
++	return nil
++}
++
++// canonicalID matches the identifiers the coordinator generates:
++// prefix + 8 characters from the upper-cased base64url alphabet.
++func canonicalID(id, prefix string) bool {
++	if len(id) != len(prefix)+8 || !strings.HasPrefix(id, prefix) {
++		return false
++	}
++	for _, c := range id[len(prefix):] {
++		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
++			return false
++		}
++	}
++	return true
++}
++
++func distinctNonEmpty(xs []string) bool {
++	if len(xs) == 0 {
++		return false
++	}
++	seen := map[string]bool{}
++	for _, x := range xs {
++		if x == "" || seen[x] {
++			return false
++		}
++		seen[x] = true
++	}
++	return true
++}
+--- /dev/null
++++ b/phoenix/recovery/policy_test.go
+@@ -0,0 +1,105 @@
++package recovery
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	phoenixcrypto "github.com/phoenixmesh/phoenixmesh/phoenix/crypto"
++	"github.com/phoenixmesh/phoenixmesh/phoenix/domain"
++)
++
++var policyNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++
++func validAuthorization() domain.EpochAuthorization {
++	pub, _ := phoenixcrypto.DeterministicKey("policy-test-issuer")
++	return domain.EpochAuthorization{EpochID: "PHX-AB12CD34", IncidentID: "INC-AB12CD34", CreatedAt: policyNow.Add(-time.Minute), ExpiresAt: policyNow.Add(5 * time.Minute), Threshold: 3, AuthorizedWorkloads: []string{"payment-api"}, AuthorizedResources: []string{"ledger-service"}, MaximumCredentialTTL: 60, TrustSnapshotHash: phoenixcrypto.Hash([]byte("capsule")), EphemeralIssuerPublicKey: phoenixcrypto.EncodePublic(pub)}
++}
++
++func validCapsule() domain.TrustCapsule {
++	return domain.TrustCapsule{CapsuleID: "capsule-payment-v1", Version: 1, WorkloadID: "payment-api", ImageDigest: "sha256:demo-payment-v1", ConfigHash: "sha256:payment-config-v1", AllowedResources: []string{"ledger-service"}, AllowedActions: []string{"ledger:write", "ledger:read"}, MaximumEmergencyTTL: 60}
++}
++
++func TestValidateAuthorization(t *testing.T) {
++	if err := ValidateAuthorization(validAuthorization(), policyNow); err != nil {
++		t.Fatalf("valid authorization rejected: %v", err)
++	}
++	exact := validAuthorization()
++	exact.CreatedAt = policyNow.Add(-time.Second)
++	exact.ExpiresAt = exact.CreatedAt.Add(MaxEpochLifetime)
++	if err := ValidateAuthorization(exact, policyNow); err != nil {
++		t.Fatalf("exactly 10-minute lifetime rejected: %v", err)
++	}
++	for name, mutate := range map[string]func(*domain.EpochAuthorization){
++		"lifetime over 10 minutes": func(a *domain.EpochAuthorization) { a.ExpiresAt = a.CreatedAt.Add(MaxEpochLifetime + time.Second) },
++		"expired at boundary":      func(a *domain.EpochAuthorization) { a.ExpiresAt = policyNow },
++		"created in the future":    func(a *domain.EpochAuthorization) { a.CreatedAt = policyNow.Add(time.Second) },
++		"inverted window":          func(a *domain.EpochAuthorization) { a.CreatedAt, a.ExpiresAt = a.ExpiresAt, a.CreatedAt },
++		"zero created":             func(a *domain.EpochAuthorization) { a.CreatedAt = time.Time{} },
++		"threshold 2":              func(a *domain.EpochAuthorization) { a.Threshold = 2 },
++		"threshold 4":              func(a *domain.EpochAuthorization) { a.Threshold = 4 },
++		"credential TTL zero":      func(a *domain.EpochAuthorization) { a.MaximumCredentialTTL = 0 },
++		"credential TTL over 120":  func(a *domain.EpochAuthorization) { a.MaximumCredentialTTL = 121 },
++		"missing snapshot":         func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = "" },
++		"non-canonical snapshot":   func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = "capsule-1" },
++		"uppercase snapshot":       func(a *domain.EpochAuthorization) { a.TrustSnapshotHash = strings.ToUpper(a.TrustSnapshotHash) },
++		"empty epoch id":           func(a *domain.EpochAuthorization) { a.EpochID = "" },
++		"non-canonical epoch id":   func(a *domain.EpochAuthorization) { a.EpochID = "epoch-1" },
++		"lowercase incident id":    func(a *domain.EpochAuthorization) { a.IncidentID = "INC-ab12cd34" },
++		"incident id wrong prefix": func(a *domain.EpochAuthorization) { a.IncidentID = "PHX-AB12CD34" },
++		"no workloads":             func(a *domain.EpochAuthorization) { a.AuthorizedWorkloads = nil },
++		"duplicate resource": func(a *domain.EpochAuthorization) {
++			a.AuthorizedResources = []string{"ledger-service", "ledger-service"}
++		},
++		"empty resource":     func(a *domain.EpochAuthorization) { a.AuthorizedResources = []string{""} },
++		"invalid issuer key": func(a *domain.EpochAuthorization) { a.EphemeralIssuerPublicKey = "not-a-key" },
++		"missing issuer key": func(a *domain.EpochAuthorization) { a.EphemeralIssuerPublicKey = "" },
++	} {
++		a := validAuthorization()
++		mutate(&a)
++		if err := ValidateAuthorization(a, policyNow); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
++
++func TestValidateCapsulePolicy(t *testing.T) {
++	if err := ValidateCapsulePolicy(validCapsule()); err != nil {
++		t.Fatalf("valid capsule rejected: %v", err)
++	}
++	for name, mutate := range map[string]func(*domain.TrustCapsule){
++		"foreign workload":    func(c *domain.TrustCapsule) { c.WorkloadID = "other-api" },
++		"foreign resource":    func(c *domain.TrustCapsule) { c.AllowedResources = []string{"ledger-service", "iam-service"} },
++		"escalated action":    func(c *domain.TrustCapsule) { c.AllowedActions = []string{"ledger:write", "iam:admin"} },
++		"no actions":          func(c *domain.TrustCapsule) { c.AllowedActions = nil },
++		"emergency TTL zero":  func(c *domain.TrustCapsule) { c.MaximumEmergencyTTL = 0 },
++		"emergency TTL > 120": func(c *domain.TrustCapsule) { c.MaximumEmergencyTTL = 121 },
++		"missing image":       func(c *domain.TrustCapsule) { c.ImageDigest = "" },
++		"missing config":      func(c *domain.TrustCapsule) { c.ConfigHash = "" },
++		"version zero":        func(c *domain.TrustCapsule) { c.Version = 0 },
++	} {
++		c := validCapsule()
++		mutate(&c)
++		if err := ValidateCapsulePolicy(c); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
++
++func TestValidateAuthorizationScope(t *testing.T) {
++	if err := ValidateAuthorizationScope(validAuthorization(), validCapsule()); err != nil {
++		t.Fatalf("in-scope authorization rejected: %v", err)
++	}
++	for name, mutate := range map[string]func(*domain.EpochAuthorization){
++		"foreign workload":       func(a *domain.EpochAuthorization) { a.AuthorizedWorkloads = []string{"other-api"} },
++		"extra workload":         func(a *domain.EpochAuthorization) { a.AuthorizedWorkloads = []string{"payment-api", "other-api"} },
++		"resource outside":       func(a *domain.EpochAuthorization) { a.AuthorizedResources = []string{"ledger-service", "iam-service"} },
++		"TTL over capsule limit": func(a *domain.EpochAuthorization) { a.MaximumCredentialTTL = 61 },
++	} {
++		a := validAuthorization()
++		mutate(&a)
++		if err := ValidateAuthorizationScope(a, validCapsule()); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
